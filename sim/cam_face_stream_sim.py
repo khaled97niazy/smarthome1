@@ -5,7 +5,7 @@ Virtual ESP32-CAM Node 1 (Digital Twin of src/cam_face_stream/main.cpp)
 Simulates the temporary offloaded-AI camera firmware:
 - Clean raw MJPEG stream on port 8082 (/stream) with NO baked-in bounding boxes
 - Web Management Dashboard & Laptop AI Feedback API on port 8081
-- Dual-Path Hub notifications (UDP simulated ESP-NOW + HTTP POST /api/cam/event)
+- Local UDP models accepted camera events for actuator and telemetry tests.
 """
 
 import argparse
@@ -16,13 +16,11 @@ import socket
 import struct
 import threading
 import time
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from PIL import Image, ImageDraw
 
 HUB_UDP_PORT = 9000
-HUB_HTTP_URL = "http://127.0.0.1:8080/api/cam/event"
 
 PACKET_MAGIC = 0x53484331  # "SHC1"
 CAM_SOURCE_FACE = 1
@@ -105,11 +103,10 @@ class StreamCamState:
         self.new_frame_event = threading.Event()
         self.dashboard_html = load_firmware_dashboard_html(stream_port)
 
-    def send_dual_path_event(self, event_type: int, match_id: int, conf: int, label: str) -> bool:
+    def send_event(self, event_type: int, match_id: int, conf: int, label: str) -> bool:
         self.seq += 1
         seq = self.seq
         udp_ok = False
-        http_ok = False
 
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -130,30 +127,7 @@ class StreamCamState:
         except Exception as exc:
             print(f"[STREAM-CAM-SIM] UDP send error: {exc}")
 
-        if event_type != CAM_EVENT_HEARTBEAT:
-            try:
-                payload = json.dumps(
-                    {
-                        "source": CAM_SOURCE_FACE,
-                        "event": event_type,
-                        "matchId": match_id,
-                        "confidence": min(max(int(conf), 0), 100),
-                        "seq": seq,
-                        "label": label,
-                    }
-                ).encode("utf-8")
-                req = urllib.request.Request(
-                    HUB_HTTP_URL,
-                    data=payload,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=0.6) as resp:
-                    http_ok = resp.status == 200
-            except Exception as exc:
-                print(f"[STREAM-CAM-SIM] HTTP send error: {exc}")
-
-        return udp_ok or http_ok
+        return udp_ok
 
 
 def frame_generator_loop(cam: StreamCamState, stop_event: threading.Event):
@@ -187,7 +161,7 @@ def frame_generator_loop(cam: StreamCamState, stop_event: threading.Event):
 
         if now - last_heartbeat >= 1.5:
             last_heartbeat = now
-            cam.send_dual_path_event(CAM_EVENT_HEARTBEAT, 0, 100, "FACE-CAM")
+            cam.send_event(CAM_EVENT_HEARTBEAT, 0, 100, "FACE-CAM")
 
         stop_event.wait(0.05)  # ~20 FPS clean hardware-like stream
 
@@ -379,7 +353,7 @@ def make_http_handler(cam: StreamCamState):
                 infer_ms = max(0, int(self._param(qs, body, "inferenceMs", 0)))
                 model_name = self._param(qs, body, "laptopModel", None)
                 trigger_hub = self._param(qs, body, "triggerHub", True) in (True, 1, "1", "true", "True")
-                force = self._param(qs, body, "force", False) in (True, 1, "1", "true", "True")
+                live = self._param(qs, body, "livenessVerified", False) in (True, 1, "1", "true", "True")
 
                 hub_dispatched = False
                 hub_action = "none"
@@ -399,7 +373,7 @@ def make_http_handler(cam: StreamCamState):
                         if name == "---":
                             name = f"ID-{match_id}"
                         display_res = "RECOGNIZED"
-                        if trigger_hub and (force or (now - cam.last_recognized_sent >= RECOGNIZED_COOLDOWN_S)):
+                        if trigger_hub and live and now - cam.last_recognized_sent >= RECOGNIZED_COOLDOWN_S:
                             cam.last_recognized_sent = now
                             send_event_args = (CAM_EVENT_RECOGNIZED, match_id, conf_pct, name)
                             hub_action = "DOOR_OPEN"
@@ -410,9 +384,9 @@ def make_http_handler(cam: StreamCamState):
                         if name == "---":
                             name = "Unknown"
                         cam.unknown_streak += 1
-                        if cam.unknown_streak >= cam.cfg["unknownConfirm"] or force:
+                        if cam.unknown_streak >= cam.cfg["unknownConfirm"]:
                             display_res = "UNKNOWN"
-                            if trigger_hub and cam.cfg["armed"] and (force or (now - cam.last_unknown_sent >= UNKNOWN_COOLDOWN_S)):
+                            if trigger_hub and cam.cfg["armed"] and now - cam.last_unknown_sent >= UNKNOWN_COOLDOWN_S:
                                 cam.last_unknown_sent = now
                                 send_event_args = (CAM_EVENT_UNKNOWN, -1, conf_pct, "UNKNOWN")
                                 hub_action = "INTRUDER_ALARM"
@@ -445,7 +419,7 @@ def make_http_handler(cam: StreamCamState):
                     uconf_snap = cam.cfg["unknownConfirm"]
 
                 if send_event_args is not None:
-                    hub_dispatched = cam.send_dual_path_event(*send_event_args)
+                    hub_dispatched = cam.send_event(*send_event_args)
 
                 self._send_json(
                     200,
@@ -521,8 +495,7 @@ def make_http_handler(cam: StreamCamState):
                         cam.last_result = "RECOGNIZED"
                     else:
                         cam.enroll_message = msg
-                hub_sent = cam.send_dual_path_event(CAM_EVENT_RECOGNIZED, new_id, 100, name) if (ok and new_id >= 0) else False
-                self._send_json(200, {"ok": ok, "hubDispatched": hub_sent})
+                self._send_json(200, {"ok": ok, "hubDispatched": False})
                 return
 
             if path == "/api/delete":
@@ -578,16 +551,6 @@ def make_http_handler(cam: StreamCamState):
                     res_dims = [(320, 240), (480, 320), (640, 480)]
                     cam.frame_width, cam.frame_height = res_dims[cam.cfg["frameRes"]]
                 self._send_json(200, {"ok": True})
-                return
-
-            if path == "/api/test":
-                ok = int(self._param(qs, body, "ok", 0)) != 0
-                sent = (
-                    cam.send_dual_path_event(CAM_EVENT_RECOGNIZED, 0, 100, "TEST-USER")
-                    if ok
-                    else cam.send_dual_path_event(CAM_EVENT_UNKNOWN, -1, 0, "TEST-UNKNOWN")
-                )
-                self._send_json(200, {"sent": sent})
                 return
 
             self.send_error(404)

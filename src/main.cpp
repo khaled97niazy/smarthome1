@@ -1,3 +1,6 @@
+#include "secure_ota.h"
+#include "gate_security.h"
+#include <esp_sntp.h>
 // Smart Home Automation, Safety & Access System (ESP32 Main Hub)
 // Features:
 // 1- Flame detection (analog flame sensor AO -> GPIO34)
@@ -317,7 +320,7 @@ bool isRfidHealthy() {
   }
   // Verify registers configured by PCD_Init() to catch brownout/power-glitch resets
   byte tMode = rfid.PCD_ReadRegister(MFRC522::TModeReg);
-  byte txAuto = rfid.PCD_ReadRegister(MFRC522::TxAutoReg);
+  byte txAuto = rfid.PCD_ReadRegister(MFRC522::TxASKReg);
   return (tMode == 0x80) && (txAuto == 0x40);
 }
 
@@ -476,7 +479,7 @@ void onEspNowRecv(const uint8_t *mac_addr, const uint8_t *data, int len) {
   if (pkt.magic != SmartHomeNet::PACKET_MAGIC) {
     return;
   }
-  pkt.label[sizeof(pkt.label) - 1] = '\0';
+  if (!mac_addr) return;
 
   portENTER_CRITICAL(&rxMux);
   size_t nextHead = (rxHead + 1) % RX_QUEUE_CAP;
@@ -577,12 +580,10 @@ void onVoiceCommandReceived(VoiceCommand cmd) {
       setLightState(!lightState);
       break;
     case CMD_OPEN_DOOR:
-      doorOpenUntilMs = millis() + g_cfg.doorHoldMs;
-      setDoorOpen(true);
+      // Microphone input has no authenticated identity.
       break;
     case CMD_OPEN_GATE:
-      plateGateUntilMs = millis() + g_cfg.gateHoldMs;
-      setGateOpen(true);
+      // Microphone input has no authenticated identity.
       break;
     case CMD_SIREN_MUTE:
       g_cfg.sirenMuted = true;
@@ -835,7 +836,17 @@ void handleCamEvent(const IncomingCamPacket &item, unsigned long now) {
     return;
   }
 
-  // Deduplicate Dual-Path (ESP-NOW + HTTP POST) deliveries for the same camera event
+  if (pkt.event == SmartHomeNet::CAM_EVENT_GUEST_QR) {
+    if (!doorOpen && GateSecurity::redeem(pkt.label, now)) {
+      camAlarmUntilMs = 0;
+      doorOpenUntilMs = now + g_cfg.doorHoldMs;
+      setDoorOpen(true);
+      addEventLog("success", "Guest pass accepted");
+    }
+    return;
+  }
+
+  // Group repeated observations of the same face without reusing a radio challenge.
   if (telemetry->lastEventMs != 0) {
     bool sameSeq = (pkt.seq != 0 && pkt.seq == telemetry->lastSeq &&
                     (now - telemetry->lastEventMs < 2000));
@@ -860,6 +871,9 @@ void handleCamEvent(const IncomingCamPacket &item, unsigned long now) {
 
   char logMsg[72];
   if (pkt.event == SmartHomeNet::CAM_EVENT_RECOGNIZED) {
+    if (GateSecurity::lockedDown()) return;
+    GateSecurity::knownFace();
+    GateSecurity::audit("face-camera", "face-allowed", "");
     camAlarmUntilMs = 0; // Cancel camera alarm on valid authorization
     if (pkt.source == SmartHomeNet::CAM_SOURCE_FACE) {
       doorOpenUntilMs = now + g_cfg.doorHoldMs;
@@ -869,6 +883,7 @@ void handleCamEvent(const IncomingCamPacket &item, unsigned long now) {
       addEventLog("success", logMsg);
     }
   } else if (pkt.event == SmartHomeNet::CAM_EVENT_UNKNOWN) {
+    GateSecurity::unknownFace(now);
     camAlarmUntilMs = now + g_cfg.camAlarmMs;
     startSiren(now);
     if (g_cfg.voiceSpokenEnabled) speakSentence(VOICE_SENT_ACCESS_DENIED);
@@ -902,6 +917,8 @@ void handleCamProxy(int camNum) {
 
   client.print("GET /preview.jpg HTTP/1.1\r\nHost: ");
   client.print(host);
+  client.print("\r\nX-Camera-Key: ");
+  client.print(GateSecurity::cameraServiceKey());
   client.print("\r\nConnection: close\r\n\r\n");
 
   unsigned long startMs = millis();
@@ -960,54 +977,6 @@ void handleCamProxy(int camNum) {
     updateSiren(curMs);
   }
   client.stop();
-}
-
-// ---------------------------------------------------------------------------
-// Web API: Dual-Path Camera Event Endpoint (/api/cam/event)
-// Receives JSON access control events from camera nodes as an HTTP backup to ESP-NOW
-// ---------------------------------------------------------------------------
-void handleApiCamEvent() {
-  if (server.method() != HTTP_POST) {
-    server.send(405, "text/plain", "Method Not Allowed");
-    return;
-  }
-  if (!server.hasArg("plain")) {
-    server.send(400, "text/plain", "Missing body");
-    return;
-  }
-  String body = server.arg("plain");
-
-  int source = SmartHomeNet::CAM_SOURCE_FACE;
-  int event = SmartHomeNet::CAM_EVENT_HEARTBEAT;
-  int matchId = -1;
-  int confidence = 100;
-  uint32_t seq = 0;
-  char label[24] = "none";
-
-  int intVal = 0;
-  if (smartHomeJsonGetInt(body, "source", intVal)) source = intVal;
-  if (smartHomeJsonGetInt(body, "event", intVal)) event = intVal;
-  if (smartHomeJsonGetInt(body, "matchId", intVal)) matchId = intVal;
-  if (smartHomeJsonGetInt(body, "confidence", intVal)) confidence = intVal;
-  if (smartHomeJsonGetInt(body, "seq", intVal) && intVal >= 0) seq = static_cast<uint32_t>(intVal);
-  smartHomeJsonGetString(body, "label", label, sizeof(label));
-
-  SmartHomeNet::CamEventPacket pkt = {};
-  pkt.magic = SmartHomeNet::PACKET_MAGIC;
-  pkt.source = static_cast<uint8_t>(source);
-  pkt.event = static_cast<uint8_t>(event);
-  pkt.matchId = static_cast<int16_t>(matchId);
-  pkt.confidence = static_cast<uint8_t>(constrain(confidence, 0, 100));
-  pkt.seq = seq;
-  strncpy(pkt.label, label, sizeof(pkt.label) - 1);
-  pkt.label[sizeof(pkt.label) - 1] = '\0';
-
-  IncomingCamPacket inPkt;
-  inPkt.pkt = pkt;
-  memset(inPkt.srcMac, 0, 6); // HTTP origin
-  handleCamEvent(inPkt, millis());
-
-  server.send(200, "application/json", "{\"status\":\"ok\",\"path\":\"http\"}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1537,7 +1506,7 @@ void handleRoot() {
       <div class="cam-actions">
         <button onclick="triggerAction('door_open')">🔓 Unlock Door (Servo 3)</button>
         <button class="secondary" onclick="triggerAction('door_close')">🔒 Lock Door</button>
-        <a id="cam1LinkBtn" class="btn secondary" href="http://192.168.4.101/" target="_blank">Open Face UI ↗</a>
+        <a id="cam1LinkBtn" class="btn secondary" href="https://camera.home.arpa/" target="_blank" rel="noopener">Open Face UI ↗</a>
       </div>
     </div>
 
@@ -1856,48 +1825,32 @@ void handleRoot() {
 
 </div>
 
+<section class="card" id="guestPanel" hidden>
+  <h2>Guest Passes</h2>
+  <label for="guestSelect">Pass</label>
+  <select id="guestSelect"><option value="">New guest pass</option></select>
+  <p id="guestDetails"></p>
+  <label for="guestSeconds">Valid for from now (seconds)</label>
+  <input id="guestSeconds" type="number" min="1" max="86400" value="300">
+  <label for="guestMode">Entry policy</label>
+  <select id="guestMode"><option value="single">One entry</option><option value="repeat">Repeat entry until expiry</option></select>
+  <p>
+    <button class="btn" id="guestSubmit" type="button">Issue pass</button>
+    <button class="btn secondary" id="guestRevoke" type="button" hidden>Revoke</button>
+    <button class="btn secondary" id="guestShowQr" type="button" hidden>Show QR</button>
+  </p>
+  <p id="guestMessage" role="status"></p>
+  <img id="guestQr" alt="Guest access QR code" width="270" height="270" hidden>
+  <p><a href="/api/security/audit">Export security audit</a>
+    <button class="btn secondary" type="button" id="clearLockdown">Clear automated entry lockdown</button>
+  </p>
+</section>
 <script>
 let cfgLoaded = false;
-let cam1MjpegActive = false;
-let cam1MjpegFrames = 0;
-let cam1LastFpsTs = performance.now();
-
-// Auto-refresh camera frames with direct stream support (without leaking extra MJPEG client slots)
-function streamCam(camId, imgId, badgeId, perfId, tagId){
-  const img = document.getElementById(imgId);
-  if (camId === 1) {
-    // Only attempt direct 192.168.4.101:81 MJPEG when browsing on the SoftAP subnet
-    const canDirectStream = (window.location.hostname === "192.168.4.1");
-    if (!canDirectStream) {
-      pollSnapshot(camId, imgId, badgeId, perfId);
-      return;
-    }
-    cam1MjpegActive = true;
-    cam1MjpegFrames = 0;
-    cam1LastFpsTs = performance.now();
-    img.onload = () => {
-      if (!cam1MjpegActive) return;
-      document.getElementById(badgeId).textContent = "LIVE (MJPEG)";
-      document.getElementById(badgeId).className = "badge b-ok";
-      cam1MjpegFrames++;
-      const now = performance.now();
-      if (now - cam1LastFpsTs >= 1000) {
-        const fps = Math.round((cam1MjpegFrames * 1000) / (now - cam1LastFpsTs) * 10) / 10;
-        document.getElementById(perfId).textContent = fps + " FPS";
-        cam1MjpegFrames = 0;
-        cam1LastFpsTs = now;
-      }
-    };
-    img.onerror = () => {
-      if (!cam1MjpegActive) return;
-      cam1MjpegActive = false;
-      img.onload = null;
-      img.onerror = null;
-      pollSnapshot(camId, imgId, badgeId, perfId);
-    };
-    img.src = "http://192.168.4.101:81/stream?t=" + Date.now();
-    return;
-  }
+function dashboardFetch(url, options = {}) {
+  const request = {...options};
+  if (request.method === 'POST') request.headers = {'X-Gate-Action': 'dashboard'};
+  return fetch(url, request);
 }
 
 function pollSnapshot(camId, imgId, badgeId, perfId){
@@ -1922,7 +1875,7 @@ function pollSnapshot(camId, imgId, badgeId, perfId){
 
 async function refreshStatus(){
   try{
-    const r = await fetch('/api/status');
+    const r = await dashboardFetch('/api/status');
     const d = await r.json();
 
     // Master Alarms
@@ -2184,7 +2137,7 @@ async function refreshStatus(){
 }
 
 async function triggerAction(act){
-  await fetch('/api/control?action=' + act, {method:'POST'});
+  await dashboardFetch('/api/control?action=' + act, {method:'POST'});
   refreshStatus();
 }
 
@@ -2210,7 +2163,7 @@ async function saveSettings(){
     pir_eh: document.getElementById('cfgPirEH').value,
     pir_em: document.getElementById('cfgPirEM').value
   });
-  await fetch('/api/config?' + p.toString(), {method:'POST'});
+  await dashboardFetch('/api/config?' + p.toString(), {method:'POST'});
   alert('Settings saved to NVS!');
   cfgLoaded = false;
   refreshStatus();
@@ -2219,7 +2172,7 @@ async function saveSettings(){
 async function syncBrowserTime(){
   const now = new Date();
   const epoch = Math.floor(now.getTime() / 1000);
-  await fetch('/api/time?epoch=' + epoch, {method:'POST'});
+  await dashboardFetch('/api/time?epoch=' + epoch, {method:'POST'});
   alert('System clock synchronized with browser: ' + now.toLocaleTimeString());
   refreshStatus();
 }
@@ -2228,7 +2181,7 @@ async function setManualTime(){
   const h = document.getElementById('manHour').value;
   const m = document.getElementById('manMin').value;
   if(h === '' || m === ''){ alert('Please enter hour and minute'); return; }
-  await fetch('/api/time?hour=' + h + '&min=' + m, {method:'POST'});
+  await dashboardFetch('/api/time?hour=' + h + '&min=' + m, {method:'POST'});
   alert('System clock updated to ' + h.padStart(2,'0') + ':' + m.padStart(2,'0'));
   refreshStatus();
 }
@@ -2236,7 +2189,7 @@ async function setManualTime(){
 async function saveWifi(disconnect){
   if(disconnect){
     if(confirm('Disconnect from Home Wi-Fi?')){
-      await fetch('/api/wifi?disconnect=1', {method:'POST'});
+      await dashboardFetch('/api/wifi?disconnect=1', {method:'POST'});
       cfgLoaded = false;
       refreshStatus();
     }
@@ -2246,14 +2199,87 @@ async function saveWifi(disconnect){
   const pass = document.getElementById('staPass').value;
   if(!ssid){ alert('Please enter Wi-Fi SSID'); return; }
   const p = new URLSearchParams({ ssid: ssid, pass: pass });
-  await fetch('/api/wifi?' + p.toString(), {method:'POST'});
+  await dashboardFetch('/api/wifi?' + p.toString(), {method:'POST'});
   alert('Connecting to ' + ssid + '... Check status in a few seconds.');
   cfgLoaded = false;
   refreshStatus();
 }
 
-// Start live streams & polling
-streamCam(1, 'cam1Img', 'cam1Status', 'cam1Fps', 'cam1Tag');
+const guest = id => document.getElementById(id);
+let guestPasses = [];
+let guestClockReady = false;
+
+function renderGuestSettings() {
+  const pass = guestPasses.find(item => item.id === guest('guestSelect').value);
+  guest('guestSeconds').value = pass && pass.active ?
+    Math.max(1, pass.expiry - Math.floor(Date.now() / 1000)) : 300;
+  guest('guestMode').value = pass && pass.repeat ? 'repeat' : 'single';
+  guest('guestDetails').textContent = pass ?
+    (pass.revoked ? 'Revoked' : pass.active ? 'Active' : 'Inactive') +
+      ' | Valid until ' + new Date(pass.expiry * 1000).toLocaleString() +
+      ' | Total entries ' + pass.used : '';
+  guest('guestSubmit').textContent = !pass ? 'Issue pass' : pass.active ? 'Save changes' : 'Reactivate pass';
+  guest('guestSubmit').disabled = !guestClockReady || Boolean(pass && pass.revoked);
+  guest('guestRevoke').hidden = !pass || pass.revoked;
+  guest('guestShowQr').hidden = !pass || !pass.active;
+  guest('guestQr').hidden = true;
+  guest('guestQr').removeAttribute('src');
+}
+
+async function refreshGuestPasses(selected = guest('guestSelect').value) {
+  const response = await dashboardFetch('/api/guest/passes');
+  if (response.status === 403) return;
+  guest('guestPanel').hidden = false;
+  if (!response.ok) throw new Error(await response.text());
+  const data = await response.json();
+  guestClockReady = data.clockReady;
+  guestPasses = data.passes;
+  const select = guest('guestSelect');
+  select.replaceChildren(new Option('New guest pass', ''));
+  guestPasses.forEach(pass => select.add(new Option(pass.id.slice(-8) +
+    (pass.revoked ? ' - Revoked' : pass.active ? ' - Active' : ' - Inactive'), pass.id)));
+  select.value = guestPasses.some(pass => pass.id === selected) ? selected : '';
+  renderGuestSettings();
+  if (!guestClockReady) guest('guestMessage').textContent = 'Guest entry requires synchronized hub time.';
+}
+
+async function saveGuestPass(revoke = false) {
+  const pass = guestPasses.find(item => item.id === guest('guestSelect').value);
+  const operation = revoke ? 'revoke' : !pass ? 'issue' : pass.active ? 'edit' : 'reactivate';
+  const params = new URLSearchParams({operation, id: pass ? pass.id : '',
+    seconds: guest('guestSeconds').value, mode: guest('guestMode').value});
+  guest('guestSubmit').disabled = true;
+  try {
+    const response = await dashboardFetch('/api/guest/passes?' + params, {method: 'POST'});
+    const message = await response.text();
+    if (!response.ok) throw new Error(message);
+    await refreshGuestPasses(message);
+    guest('guestMessage').textContent = revoke ? 'Pass revoked.' : 'Pass saved.';
+    if (!revoke) guest('guestShowQr').click();
+  } catch (error) {
+    await refreshGuestPasses().catch(() => {});
+    guest('guestMessage').textContent = error.message;
+  }
+}
+
+guest('guestSelect').onchange = renderGuestSettings;
+guest('guestSubmit').onclick = () => saveGuestPass();
+guest('guestRevoke').onclick = () => {
+  if (confirm('Permanently revoke this guest pass?')) saveGuestPass(true);
+};
+guest('guestShowQr').onclick = () => {
+  const image = guest('guestQr');
+  image.src = '/api/guest/qr?id=' + encodeURIComponent(guest('guestSelect').value) + '&t=' + Date.now();
+  image.hidden = false;
+};
+guest('clearLockdown').onclick = async () => {
+  const response = await dashboardFetch('/api/security/unlock', {method: 'POST'});
+  guest('guestMessage').textContent = await response.text();
+};
+refreshGuestPasses().catch(error => { guest('guestMessage').textContent = error.message; });
+
+// Start preview and status polling
+pollSnapshot(1, 'cam1Img', 'cam1Status', 'cam1Fps');
 refreshStatus();
 setInterval(refreshStatus, 1000);
 </script>
@@ -2267,12 +2293,14 @@ setInterval(refreshStatus, 1000);
 // ---------------------------------------------------------------------------
 // Wi-Fi & ESP-NOW Initialization
 // ---------------------------------------------------------------------------
-void onWiFiEvent(WiFiEvent_t event) {
+void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   if (event == ARDUINO_EVENT_WIFI_AP_STACONNECTED) {
+    GateSecurity::recordStationEvent(info.wifi_ap_staconnected.mac, true);
     char msg[64];
     snprintf(msg, sizeof(msg), "Device connected to Hub SoftAP (%d active)", WiFi.softAPgetStationNum() + 1);
     addEventLog("info", msg);
   } else if (event == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED) {
+    GateSecurity::recordStationEvent(info.wifi_ap_stadisconnected.mac, false);
     char msg[64];
     snprintf(msg, sizeof(msg), "Device disconnected from Hub SoftAP (%d active)", WiFi.softAPgetStationNum());
     addEventLog("info", msg);
@@ -2280,7 +2308,8 @@ void onWiFiEvent(WiFiEvent_t event) {
     char msg[64];
     snprintf(msg, sizeof(msg), "Home Wi-Fi connected! Assigned IP: %s", WiFi.localIP().toString().c_str());
     addEventLog("success", msg);
-    configTime(0, 0, "pool.ntp.org", "time.google.com");
+    sntp_set_time_sync_notification_cb([](struct timeval *tv) { GateSecurity::clockSynchronized(tv->tv_sec); });
+    if (*GateSecurity::ntpServer()) configTime(0, 0, GateSecurity::ntpServer());
   } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
     static unsigned long lastStaDiscMs = 0;
     if (millis() - lastStaDiscMs >= 10000) {
@@ -2294,23 +2323,29 @@ void initHubWiFi() {
   WiFi.persistent(false);
   WiFi.onEvent(onWiFiEvent);
 
-  bool hasSta = (strlen(g_cfg.staSsid) > 0);
-  if (hasSta) {
-    WiFi.mode(WIFI_AP_STA);
-  } else {
-    WiFi.mode(WIFI_AP);
+  const bool hasSta = strlen(g_cfg.staSsid) > 0;
+  const String password = GateSecurity::wifiPassword();
+  const bool hasDeviceNetwork = password.length() >= 16 && password.length() <= 63;
+  WiFi.mode(hasDeviceNetwork ? (hasSta ? WIFI_AP_STA : WIFI_AP) : (hasSta ? WIFI_STA : WIFI_OFF));
+
+  if (hasDeviceNetwork || hasSta) {
+    WiFi.setTxPower(WIFI_POWER_19_5dBm);
+    WiFi.setSleep(false);
   }
 
-  // Maximize TX power (19.5 dBm) for maximum wireless coverage to nodes
-  WiFi.setTxPower(WIFI_POWER_19_5dBm);
-  WiFi.setSleep(false);
-
-  IPAddress apIp(SmartHomeNet::HUB_IP[0], SmartHomeNet::HUB_IP[1],
-                 SmartHomeNet::HUB_IP[2], SmartHomeNet::HUB_IP[3]);
-  IPAddress subnet(SmartHomeNet::SUBNET_MASK[0], SmartHomeNet::SUBNET_MASK[1],
-                   SmartHomeNet::SUBNET_MASK[2], SmartHomeNet::SUBNET_MASK[3]);
-  WiFi.softAPConfig(apIp, apIp, subnet);
-  WiFi.softAP(SmartHomeNet::AP_SSID, SmartHomeNet::AP_PASS, SmartHomeNet::WIFI_CHANNEL, 0, 8);
+  if (hasDeviceNetwork) {
+    IPAddress apIp(SmartHomeNet::HUB_IP[0], SmartHomeNet::HUB_IP[1],
+                   SmartHomeNet::HUB_IP[2], SmartHomeNet::HUB_IP[3]);
+    IPAddress subnet(SmartHomeNet::SUBNET_MASK[0], SmartHomeNet::SUBNET_MASK[1],
+                     SmartHomeNet::SUBNET_MASK[2], SmartHomeNet::SUBNET_MASK[3]);
+    if (!WiFi.softAPConfig(apIp, apIp, subnet) ||
+        !WiFi.softAP(SmartHomeNet::AP_SSID, password.c_str(), SmartHomeNet::WIFI_CHANNEL, 0, 8)) {
+      WiFi.softAPdisconnect(true);
+      Serial.println("Could not start the provisioned hub network.");
+    }
+  } else {
+    Serial.println("Hub access point requires provisioned security settings.");
+  }
 
   if (hasSta) {
     Serial.printf("[WIFI] Connecting to Home Wi-Fi: %s ...\n", g_cfg.staSsid);
@@ -2344,6 +2379,7 @@ void setup() {
 
   initDefaultSystemTime();
   loadConfigFromNvs();
+  GateSecurity::begin();
 
   // Servo timers (allocate Timers 0 & 1 for gate & door servos; Timer 2 = siren, Timer 3 = voice)
   ESP32PWM::allocateTimer(0);
@@ -2379,23 +2415,36 @@ void setup() {
   initHubWiFi();
 
   // ESP-NOW
-  if (esp_now_init() == ESP_OK) {
+  if (esp_now_init() == ESP_OK && GateSecurity::initCameraRadio()) {
     esp_now_register_recv_cb(onEspNowRecv);
     espNowReady = true;
   } else {
     Serial.println("ERROR: esp_now_init failed on Hub!");
   }
 
-  // Web Server Routes
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/api/status", HTTP_GET, handleApiStatus);
-  server.on("/api/control", HTTP_POST, handleApiControl);
-  server.on("/api/config", HTTP_POST, handleApiConfig);
-  server.on("/api/time", HTTP_POST, handleApiTime);
-  server.on("/api/wifi", HTTP_POST, handleApiWifi);
-  server.on("/api/cam/event", HTTP_POST, handleApiCamEvent);
-  server.on("/api/cam/1/preview.jpg", HTTP_GET, []() { handleCamProxy(1); });
-  server.on("/api/cam/2/preview.jpg", HTTP_GET, []() { handleCamProxy(2); });
+  // Dashboard routes are reachable only through the authenticated HTTPS ingress.
+  GateSecurity::bindDashboard(server);
+  server.on("/api/security/ota", [] {
+    if (!GateSecurity::dashboardAuthorized(server, true)) return;
+    if (server.method() != HTTP_GET && (server.method() != HTTP_POST ||
+        gateOpen || doorOpen || lastAlarmActive)) {
+      server.send(409, "text/plain", "Wait until the gates and alarms are idle.");
+      return;
+    }
+    SecureOta::handle(server);
+  });
+  server.on("/", HTTP_GET, [] { if (GateSecurity::dashboardAuthorized(server, false)) handleRoot(); });
+  server.on("/api/status", HTTP_GET, [] { if (GateSecurity::dashboardAuthorized(server, false)) handleApiStatus(); });
+  server.on("/api/control", HTTP_POST, [] {
+    if (!GateSecurity::dashboardAuthorized(server, true)) return;
+    GateSecurity::audit("operator", "manual-control", server.arg("action").substring(0, 32).c_str());
+    handleApiControl();
+  });
+  server.on("/api/config", HTTP_POST, [] { if (GateSecurity::dashboardAuthorized(server, true)) handleApiConfig(); });
+  server.on("/api/time", HTTP_POST, [] { if (GateSecurity::dashboardAuthorized(server, true)) handleApiTime(); });
+  server.on("/api/wifi", HTTP_POST, [] { if (GateSecurity::dashboardAuthorized(server, true)) handleApiWifi(); });
+  server.on("/api/cam/1/preview.jpg", HTTP_GET, [] { if (GateSecurity::dashboardAuthorized(server, false)) handleCamProxy(1); });
+  server.on("/api/cam/2/preview.jpg", HTTP_GET, [] { if (GateSecurity::dashboardAuthorized(server, false)) handleCamProxy(2); });
   server.begin();
 
   addEventLog("info", "Smart Home Hub started. Web Admin ready.");
@@ -2412,8 +2461,15 @@ void loop() {
   // 1. Process incoming ESP-NOW camera events
   IncomingCamPacket item;
   while (popCamPacket(item)) {
-    handleCamEvent(item, now);
+    if (GateSecurity::authenticateCamera(item.pkt, item.srcMac)) handleCamEvent(item, millis());
   }
+  if (GateSecurity::poll(now)) {
+    camAlarmUntilMs = now + g_cfg.camAlarmMs;
+    startSiren(now);
+    addEventLog("danger", "Hub enclosure opened. Automated entry locked.");
+  }
+
+  if (const char *networkAlert = GateSecurity::takeNetworkAlert()) addEventLog("warning", networkAlert);
 
   // 2. Service WebServer requests
   server.handleClient();

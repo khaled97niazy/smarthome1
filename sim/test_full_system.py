@@ -130,9 +130,9 @@ def run_tests():
                 break
             time.sleep(0.05)
 
-        log_test("Face recognition event delivered via Dual-Path (ESP-NOW + HTTP)", d["faceCam"]["event"] == "RECOGNIZED")
+        log_test("Face recognition event reached the simulated hub", d["faceCam"]["event"] == "RECOGNIZED")
         khaled_logs = [ev for ev in d["events"] if 'Face recognized: "Khaled"' in ev["msg"]]
-        log_test("Dual-Path deduplication prevented duplicate event log entries", len(khaled_logs) == 1, f"(count={len(khaled_logs)})")
+        log_test("One face decision was recorded", len(khaled_logs) == 1, f"(count={len(khaled_logs)})")
         log_test("Door Servo 3 smoothly swept to exactly 160°", door_reached_160, f"(reached {max_door_angle}°)")
         log_test("Door Servo 3 never exceeded 160° safety limit", max_door_angle <= 160)
 
@@ -215,25 +215,13 @@ def run_tests():
         http_post(f"{HUB_URL}/api/control?action=siren_silence")
 
         # -------------------------------------------------------------------
-        # Scenario 7: Dual-Path Network Failover (UDP Interrupted & Spaced JSON)
-        # -------------------------------------------------------------------
-        print("\n--- [Scenario 7: Dual-Path Network Failover (HTTP Backup & Spaced JSON)] ---")
-        # 1. Directly dispatch an HTTP event with standard spaces after colons to verify BUG-4 fix
-        event_payload = json.dumps({
-            "source": 1,
-            "event": 1,
-            "matchId": 1,
-            "confidence": 98,
-            "label": "Admin User"
-        }, indent=2)
-        status, body = http_post(f"{HUB_URL}/api/cam/event", data=event_payload)
-        resp = json.loads(body)
-        log_test("Hub /api/cam/event received and processed formatted spaced JSON", status == 200 and resp["path"] == "http")
-
-        time.sleep(0.5)
-        status, body = http_get(f"{HUB_URL}/api/status")
-        d = json.loads(body)
-        log_test("Spaced JSON payload extracted label 'Admin User' and unlocked door", d["faceCam"]["label"] == "Admin User" and d["doorOpen"])
+        # Scenario 7: The simulator exposes no legacy HTTP event endpoint
+        print("\n--- [Scenario 7: Camera HTTP Fallback Removed] ---")
+        try:
+            status, _ = http_post(f"{HUB_URL}/api/cam/event")
+        except urllib.error.HTTPError as error:
+            status = error.code
+        log_test("Legacy camera HTTP endpoint is unavailable", status == 404)
 
         # -------------------------------------------------------------------
         # Scenario 8: Environmental Sensors & Universal 160° Verification
@@ -274,9 +262,13 @@ def run_tests():
         # Terminate camera process to simulate Camera 1 going offline
         cam_proc.terminate()
         cam_proc.wait()
-        # Force camera offline in Hub state
-        with urllib.request.urlopen(f"{HUB_URL}/api/status") as resp:
-            pass
+        # Wait until camera telemetry has expired. While it is still fresh the hub tries the camera.
+        deadline = time.monotonic() + 16
+        while time.monotonic() < deadline:
+            _, status_body = http_get(f"{HUB_URL}/api/status")
+            if not json.loads(status_body)["faceCam"]["online"]:
+                break
+            time.sleep(0.2)
 
         t0 = time.time()
         try:

@@ -1,4 +1,5 @@
 #include "cam_hw.h"
+#include "cam_net.h"
 
 #include <Arduino.h>
 #include <WiFiClient.h>
@@ -117,22 +118,52 @@ void camStreamTask(void *pvParameters) {
           if (clients[slot]) {
             clients[slot].stop();
           }
-          // Read HTTP request lines (fast timeout avoids stalling existing streams)
-          unsigned long t0 = millis();
-          while (newClient.connected() && (millis() - t0 < 200)) {
-            if (newClient.available()) {
-              String l = newClient.readStringUntil('\n');
-              if (l == "\r" || l.length() == 0) break;
-            } else {
-              vTaskDelay(pdMS_TO_TICKS(5));
+          String cameraKey, bridgeKey, line;
+          bool requestValid = false;
+          bool firstLine = true;
+          unsigned bytesRead = 0;
+          const unsigned long started = millis();
+          while (newClient.connected() && millis() - started < 250 && bytesRead < 2048) {
+            if (!newClient.available()) {
+              vTaskDelay(pdMS_TO_TICKS(3));
+              continue;
             }
+            const char ch = newClient.read();
+            ++bytesRead;
+            if (ch == '\r') continue;
+            if (ch != '\n') {
+              line += ch;
+              if (line.length() > 512) break;
+              continue;
+            }
+            if (firstLine) {
+              firstLine = false;
+              if (!line.startsWith("GET /stream ") && !line.startsWith("GET /stream?")) break;
+            } else if (line.isEmpty()) {
+              requestValid = true;
+              break;
+            } else {
+              const int colon = line.indexOf(':');
+              if (colon > 0) {
+                String name = line.substring(0, colon);
+                String value = line.substring(colon + 1);
+                value.trim();
+                if (name.equalsIgnoreCase("X-Camera-Key")) cameraKey = value;
+                if (name.equalsIgnoreCase("X-Bridge-Key")) bridgeKey = value;
+              }
+            }
+            line.clear();
+          }
+          if (!requestValid || !camNetStreamAuthorized(cameraKey, bridgeKey)) {
+            newClient.print("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+            newClient.stop();
+            continue;
           }
 
           // Send multipart headers
           static const char STREAM_HDR[] =
               "HTTP/1.1 200 OK\r\n"
               "Content-Type: multipart/x-mixed-replace; boundary=--frame\r\n"
-              "Access-Control-Allow-Origin: *\r\n"
               "Connection: close\r\n"
               "Cache-Control: no-cache, no-store, must-revalidate, max-age=0\r\n"
               "Pragma: no-cache\r\n\r\n";

@@ -1,0 +1,83 @@
+{
+	admin off
+}
+
+smart-home.home.arpa {
+	tls internal
+	header Cache-Control "no-store"
+	reverse_proxy 192.168.4.1:80 {
+		header_up X-Gate-Gateway {$SMARTHOME_GATEWAY_KEY}
+	}
+}
+
+camera.home.arpa {
+	tls internal
+	header Cache-Control "no-store"
+	route {
+		@bridgeStream path /bridge/stream
+		handle @bridgeStream {
+			rewrite * /stream
+			reverse_proxy 192.168.4.101:81 {
+				header_up -X-Camera-Key
+				header_up -Authorization
+				flush_interval -1
+			}
+		}
+
+		@bridgeApi path /bridge/api/status /bridge/api/recognition/result /bridge/api/laptop/heartbeat /bridge/api/laptop/enrolled /bridge/api/enroll/ack /bridge/api/command/ack
+		handle @bridgeApi {
+			uri strip_prefix /bridge
+			reverse_proxy 192.168.4.101:80 {
+				header_up -X-Camera-Key
+				header_up -Authorization
+			}
+		}
+
+		handle {
+			@crossOriginWrite {
+				not method GET HEAD
+				not header Origin https://camera.home.arpa
+			}
+			respond @crossOriginWrite 403
+
+			forward_auth 192.168.4.1:80 {
+				uri /api/security/camera
+				header_up X-Gate-Gateway {$SMARTHOME_GATEWAY_KEY}
+			}
+
+			reverse_proxy /stream 192.168.4.101:81 {
+				header_up X-Camera-Key {$SMARTHOME_CAMERA_KEY}
+				header_up -X-Bridge-Key
+				header_up -Authorization
+				flush_interval -1
+			}
+			reverse_proxy 192.168.4.101:80 {
+				header_up X-Camera-Key {$SMARTHOME_CAMERA_KEY}
+				header_up -X-Bridge-Key
+				header_up -Authorization
+			}
+		}
+	}
+}
+
+plate.home.arpa {
+	tls internal
+	header Cache-Control "no-store"
+	route {
+		@crossOriginWrite {
+			not method GET HEAD
+			not header Origin https://plate.home.arpa
+		}
+		respond @crossOriginWrite 403
+
+		forward_auth 192.168.4.1:80 {
+			uri /api/security/camera
+			header_up X-Gate-Gateway {$SMARTHOME_GATEWAY_KEY}
+		}
+		reverse_proxy 192.168.4.102:80 {
+			header_up X-Camera-Key {$SMARTHOME_PLATE_KEY}
+			header_up -X-Bridge-Key
+			header_up -Authorization
+		}
+	}
+}

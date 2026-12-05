@@ -1,6 +1,6 @@
 # Smart Home Automation, Vision & Safety System (ESP32 + 2× HW-297 ESP32-CAM)
 
-A multi-node ESP32 smart home safety and biometric/vehicle access-control system built with **PlatformIO**. It combines a **Main ESP32 Hub** (`esp32dev`) with **two `HW-297` (AI-Thinker ESP32-CAM) camera nodes** communicating wirelessly over a built-in Wi-Fi SoftAP + **ESP-NOW** link—no external PC, cloud server, or home router required.
+A multi-node ESP32 smart home safety and biometric/vehicle access-control system built with **PlatformIO**. It combines a **Main ESP32 Hub** (`esp32dev`) with **two `HW-297` (AI-Thinker ESP32-CAM) camera nodes** communicating wirelessly over a built-in Wi-Fi SoftAP + **ESP-NOW** link. The secure dashboard requires a local HTTPS gateway.
 
 ---
 
@@ -15,13 +15,13 @@ A multi-node ESP32 smart home safety and biometric/vehicle access-control system
    - **INMP441 I2S Digital Microphone (`GPIO17`, `GPIO16`, `GPIO23`)**: Hardware I2S Master RX sampling at 16 kHz, real-time RMS audio level meter, Voice Activity Detection (VAD), and extensible voice command dispatcher.
    - **MFRC522 RFID Card Access**: Hardware SPI reader (`SS=GPIO5`, `RST=GPIO22`, `SCK=GPIO14`, `MOSI=GPIO13`, `MISO=GPIO12`) opening the dual car gate on authorized UID `52411902`.
    - **Car Gate Servos (`GPIO18`, `GPIO19`)**: `0° ↔ 160°` smooth non-blocking PWM ramp, opened (`5 seconds`) when an authorized RFID card is presented.
-   - **3rd Face Door Servo (`GPIO26`)**: `0° ↔ 160°` smooth non-blocking PWM ramp, opened exclusively (`3 seconds`) when Camera 1 recognizes an enrolled face.
+   - **3rd Face Door Servo (`GPIO26`)**: `0° ↔ 160°` smooth non-blocking PWM ramp, opened for its configured hold time by a valid face check, guest QR pass, or authorized operator.
    - **Intruder Siren Pulse**: Triggers a **`4-second`** siren burst (`GPIO25` + `GPIO4`) whenever Camera 1 reports an unrecognized face or an unauthorized RFID card is scanned.
-   - **Wireless Hub & Web Admin Panel**: Hosts Wi-Fi SoftAP **`SmartHome-Net`** (password `smarthome123`, channel `1`, IP `http://192.168.4.1`) + optional Home Wi-Fi STA uplink, ESP-NOW receiver, and a **Full Web Admin Dashboard**:
+   - **Wireless Hub & Web Admin Panel**: Hosts Wi-Fi SoftAP **`SmartHome-Net`** (private provisioned password, default channel `1`, device-side IP `192.168.4.1`) + optional Home Wi-Fi STA uplink, ESP-NOW receiver, and a **Full Web Admin Dashboard**:
      - **Live System Clock & Time Sync**: Displays live clock (default boot time: 12:00 PM), 1-click Browser Time Sync, and manual time setter.
      - **Smart Lighting Switch**: Interactive ON/OFF/Toggle dashboard buttons with live state feedback on `GPIO21`.
      - **Voice Assistant & VU Meter**: Real-time microphone VU level bar, speech activity indicator badge, speaker status, and instant voice verification test triggers.
-     - **Live Camera Streams**: Embedded side-by-side viewports for Camera 1 (Face) and Camera 2 (Plate) with live FPS/latency and direct/proxy streaming.
+     - **Live Camera Streams**: Authorized Camera 1 snapshots in the hub dashboard, with MJPEG in the camera HTTPS dashboard.
      - **Sensors & Telemetry**: Dynamic visual gauges and alert badges for Flame (`AO`), Smoke (`MQ-2`), Motion (`PIR`), and Ultrasonic (`HC-SR04`).
      - **Manual Overrides**: Quick-action controls for Car Gate (open/close), Face Door (unlock/lock), Smart Light (toggle), and Siren Alarm (mute/test).
      - **NVS Settings & Event Log**: Save custom thresholds, PIR schedule hours, timers, and Home Wi-Fi credentials to Flash, and view the live rolling system event log.
@@ -31,8 +31,8 @@ A multi-node ESP32 smart home safety and biometric/vehicle access-control system
    - Stores enrolled face embeddings and person names in a dedicated Flash partition (`fr` in [`partitions_cam_face.csv`](partitions_cam_face.csv)) across reboots, plus threshold/settings in NVS Flash.
    - **Real-Time MJPEG Live Video Stream**: Dedicated FreeRTOS streaming server on **Port 81** (`/stream`) with zero polling, live FPS counter, latency HUD, and face reticle overlay. Automatic fallback to high-speed snapshot pipeline if port 81 is blocked.
    - **Enhanced Guided Face Enrollment**: Interactive wizard supporting **Single Capture** and **Multi-Angle Guided (3x samples: Front, Left 15°, Right 15°)**, real-time distance and positioning guidance, 12s countdown timer, and instant **Cancel Enrollment** button.
-   - Hosts a Web UI at **`http://192.168.4.101`** (live face-box stream, multi-angle enroll, user list with `[IN VIEW]` badge, delete, clear, test buttons, calibration).
-   - **Recognized Face** → ESP-NOW triggers **Door Servo 3 (`GPIO26`)** on the Main Hub.
+   - Hosts a Web UI at **`https://camera.home.arpa`** (live face-box stream, multi-angle enroll, user list with `[IN VIEW]` badge, delete, clear, and calibration).
+   - **Recognized Face with liveness or valid guest QR** → encrypted ESP-NOW requests authorization for **Door Servo 3 (`GPIO26`)** on the Main Hub.
    - **Unknown Face** (`2` consecutive detections, `4 s` cooldown) → ESP-NOW triggers the **4 s Siren Buzzer (`GPIO25`)**.
 
 3. **Camera 2 — License Plate OCR, QR Code & Barcode Recognition (`[env:cam_plate]` / `[env:cam_plate_qr]`, [`src/cam_plate/main.cpp`](src/cam_plate/main.cpp))**
@@ -43,9 +43,9 @@ A multi-node ESP32 smart home safety and biometric/vehicle access-control system
    - **1-Click Plate Authorization**: Floating HUD action button to instantly authorize any detected plate, QR, or barcode into NVS Flash with a single click.
    - Supports live **Recognition Mode** switching saved to NVS Flash: **`Auto (QR / Barcode → OCR)`** (default in `[env:cam_plate]`), **`QR Code / Barcode Only`** (default in `[env:cam_plate_qr]`), or **`Plate OCR Only`**.
    - Stores up to **20 authorized plate strings** and camera/recognition calibration in NVS Flash across reboots.
-   - Hosts a Web UI at **`http://192.168.4.102`** (live quad/bounding-box stream, `QR CODE` / `BARCODE` / `OCR` source indicator, Add/Delete/Use Last Read plate manager with `[IN VIEW]` tracking, test buttons, mode/polarity/fuzzy/flash settings).
-   - **Authorized Plate / QR / Barcode** (`2` consecutive valid reads) → ESP-NOW opens the **2-Servo Car Gate (`GPIO18` & `GPIO19`)**.
-   - **Unknown Plate / QR / Barcode** (`2` consecutive valid reads, `4 s` cooldown) → ESP-NOW triggers the **4 s Siren Buzzer (`GPIO25`)**.
+   - Hosts a Web UI at **`https://plate.home.arpa`** (live quad/bounding-box stream, `QR CODE` / `BARCODE` / `OCR` source indicator, Add/Delete/Use Last Read plate manager with `[IN VIEW]` tracking, test buttons, mode/polarity/fuzzy/flash settings).
+   - **Authorized Plate / QR / Barcode** provides paired camera telemetry. The hub uses RFID for the car gate.
+   - **Unknown Plate / QR / Barcode** provides paired camera telemetry.
 
 ---
 
@@ -98,7 +98,7 @@ At runtime, Camera 1 (`HW-297` AI-Thinker ESP32-CAM) requires **only 5 V power a
 | **Onboard Flash LED** | Internal `GPIO4` (LEDC Ch 2, 5 kHz, 8-bit) | Auto-flash hysteresis in low light (`sceneLuma < 0.18` → ON at duty `48`, `> 0.40` → OFF) or manual slider (`0–180`). |
 | **Onboard Red Status LED** | Internal `GPIO33` (Active-LOW) | Illuminates (`LOW`) when an enrolled face is recognized; turns off (`HIGH`) when idle or unknown. |
 | **OV2640 Camera Bus** | Internal `XCLK=0` (LEDC Ch 0), `SIOD=26`, `SIOC=27`, `PWDN=32`, `VSYNC=25`, `HREF=23`, `PCLK=22`, `D0..D7=5,18,19,21,36,39,34,35` | Captures `240×240` `RGB565` frames in PSRAM (`CAMERA_GRAB_LATEST`, double-buffered) with automatic self-healing if frame grabs stall. |
-| **Wireless Link → Main ESP32 Hub** | Wi-Fi SoftAP `SmartHome-Net` (`192.168.4.101` → `192.168.4.1`) | **Dual-Path Event Delivery**: Sends 37-byte `CamEventPacket` over **ESP-NOW** + fallback **HTTP POST `/api/cam/event`** with sequence deduplication (`seq`):<br>• `CAM_EVENT_RECOGNIZED` → Unlocks **Face Door Servo 3 (`GPIO26`, `0° → 160°` for `3 s`)** + speaks *"Door unlocked"* on `GPIO4`<br>• `CAM_EVENT_UNKNOWN` (confirmed over `2` frames) → Triggers **Intruder Siren (`GPIO25`, `4 s`)** + speaks *"Access denied"* on `GPIO4`<br>• `CAM_EVENT_HEARTBEAT` (every `5 s` + immediate on connect) → Keeps Camera 1 online status & Hub proxy (`/api/cam/1/preview.jpg`) active |
+| **Wireless Link → Main ESP32 Hub** | Wi-Fi SoftAP `SmartHome-Net` (`192.168.4.101` → `192.168.4.1`) | **Encrypted ESP-NOW** with a per-event challenge. The HTTP event fallback is disabled. |
 
 ### Flashing the `HW-297` (ESP32-CAM) Boards via USB-TTL
 
@@ -144,16 +144,7 @@ pio device monitor -b 115200
 
 ## Web Dashboards & Enrollment
 
-1. Power on the **Main Hub** first (`SmartHome-Net` SoftAP starts on channel `1`).
-2. Power on **Camera 1** and **Camera 2** (with `IO0` disconnected from `GND`). They automatically join `SmartHome-Net`.
-3. Connect your phone or laptop to Wi-Fi **`SmartHome-Net`** (password: **`smarthome123`**):
-   - **Main Hub Status**: `http://192.168.4.1`
-   - **Camera 1 (Face Recognition)**: `http://192.168.4.101` — Look at the camera (~40–80 cm), enter a name, click **Enroll Next Face** (saved to Flash partition `fr`).
-   - **Camera 2 (Car Plate / QR / Barcode)**: `http://192.168.4.102` — Add plate strings manually, or hold a license plate (`~25–55 cm`), QR code (`~15–55 cm`, e.g. containing `ABC1234` or `PLATE:ABC1234`), or Code 128 / Code 39 barcode (`~15–35 cm`, filling most of preview width) in view and click **Use Last Read** → **Add Plate** (saved to NVS).
-
-> **Standalone Bench Setup (Hub Powered Off)**: If a camera cannot find `SmartHome-Net` within `12 s` of boot, it starts a temporary setup hotspot (`SmartHome-FaceCam` at `http://192.168.11.1`, or `SmartHome-PlateCam` at `http://192.168.12.1`, password `smarthome123`) while continuing to scan for the Hub in the background.
-
----
+Follow [Gate security deployment and verification](SECURITY_DEPLOYMENT.md) to provision the hub and cameras, configure trusted time, and set up HTTPS and the isolated device network. On the main dashboard, authorized operators can issue, edit, reactivate, or revoke guest QR passes. Use the Camera 1 HTTPS dashboard for enrollment, deletion, and viewing.
 
 ## Project Structure
 

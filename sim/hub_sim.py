@@ -4,7 +4,7 @@ Virtual Main ESP32 Hub (Digital Twin of src/main.cpp)
 Runs on localhost:8080.
 Simulates:
 - SoftAP Web Admin Dashboard & REST APIs
-- Dual-Path Receiver: UDP (simulated ESP-NOW on port 9000) + HTTP POST (/api/cam/event)
+- Local UDP input for logical camera-event simulation. This does not model radio security.
 - Servos 1 & 2 (Car Gate) & Servo 3 (Face Door) clamped to 160° max with 2°/20ms ramping
 - MFRC522 RFID card reader (Card 52411902 -> Gate Open 160°; Unknown -> Intruder Alarm)
 - Environmental & Proximity Sensors (Flame, Smoke, PIR, Ultrasonic)
@@ -176,7 +176,7 @@ class HubState:
             if event == CAM_EVENT_HEARTBEAT:
                 return
 
-            # Deduplicate Dual-Path (ESP-NOW + HTTP POST) deliveries for the same camera event
+            # Group repeated observations of the same simulated event.
             if self.face_cam_last_event_time > 0:
                 same_seq = (seq != 0 and seq == self.face_cam_seq and (now - self.face_cam_last_event_time < 2.0))
                 same_burst = ((now - self.face_cam_last_event_time < 0.35) and
@@ -237,7 +237,7 @@ def hub_actuator_thread():
 # ---------------------------------------------------------------------------
 def hub_udp_thread():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("0.0.0.0", HUB_UDP_PORT))
+    sock.bind(("127.0.0.1", HUB_UDP_PORT))
     print(f"[HUB-SIM] Simulated ESP-NOW UDP receiver listening on port {HUB_UDP_PORT}")
     
     while True:
@@ -573,30 +573,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(b'{"status":"ok"}')
             return
 
-        elif path == "/api/cam/event":
-            # Dual-path HTTP event receiver
-            content_len = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(content_len).decode("utf-8")
-            try:
-                ev = json.loads(body)
-                source = ev.get("source", 1)
-                event_type = ev.get("event", 1)
-                match_id = ev.get("matchId", -1)
-                conf = ev.get("confidence", 100)
-                seq = ev.get("seq", 0)
-                label = ev.get("label", "none")
-                g_hub.handle_cam_packet(source, event_type, match_id, conf, label, seq)
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"status":"ok","path":"http"}')
-                return
-            except Exception as e:
-                self.send_response(400)
-                self.end_headers()
-                self.wfile.write(b'{"error":"invalid_json"}')
-                return
-
         elif path == "/api/rfid/scan":
             uid = qs.get("uid", ["52411902"])[0]
             ok = g_hub.handle_rfid_scan(uid)
@@ -628,7 +604,7 @@ def run_hub():
     t_udp = threading.Thread(target=hub_udp_thread, daemon=True)
     t_udp.start()
 
-    server = HTTPServer(("0.0.0.0", HUB_HTTP_PORT), HubRequestHandler)
+    server = HTTPServer(("127.0.0.1", HUB_HTTP_PORT), HubRequestHandler)
     print(f"[HUB-SIM] Virtual Hub Web Server listening at http://localhost:{HUB_HTTP_PORT}")
     server.serve_forever()
 

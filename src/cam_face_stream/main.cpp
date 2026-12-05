@@ -1,3 +1,4 @@
+#include "secure_ota.h"
 // Smart Home Camera 1 (Temporary Offloaded Mode) — High-FPS Stream + Remote Laptop AI Feedback
 // Focuses exclusively on:
 //   1. Real-time hardware MJPEG live video streaming (:81/stream & /preview.jpg)
@@ -26,6 +27,8 @@
 
 #include "cam_hw.h"
 #include "cam_net.h"
+#include "guest_qr.h"
+#include <atomic>
 #include "smart_home_json.h"
 #include "smart_home_protocol.h"
 
@@ -117,6 +120,8 @@ volatile uint32_t g_capturedFrames = 0;
 int g_unknownStreak = 0;
 unsigned long g_lastRecognizedSentMs = 0;
 unsigned long g_lastUnknownSentMs = 0;
+std::atomic<bool> g_guestQrInView(false);
+bool g_unknownReported = false;
 
 uint8_t *g_motionJpgBuf = nullptr;
 
@@ -451,6 +456,7 @@ void camCaptureTask(void * /*param*/) {
       continue;
     }
 
+    g_guestQrInView.store(guestQrObserve(*fb));
     uint16_t fbW = fb->width;
     uint16_t fbH = fb->height;
     bool inSettleWindow = (now < flashSettleUntilMs);
@@ -681,8 +687,9 @@ void handleRecognitionResult() {
   bool triggerHub = true;
   readBoolParam(body, "triggerHub", triggerHub);
 
-  bool forceDispatch = false;
-  readBoolParam(body, "force", forceDispatch);
+  bool live = false;
+  readBoolParam(body, "livenessVerified", live);
+  triggerHub = triggerHub && !g_guestQrInView.load();
 
   unsigned long now = millis();
   g_lastLaptopFeedbackMs = now;
@@ -703,6 +710,7 @@ void handleRecognitionResult() {
 
   if (isRecognized) {
     g_unknownStreak = 0;
+    g_unknownReported = false;
     if (matchId < 0) matchId = 0;
     if (strcmp(cleanName, "---") == 0) {
       snprintf(cleanName, sizeof(cleanName), "ID-%d", matchId);
@@ -710,7 +718,7 @@ void handleRecognitionResult() {
     strcpy(displayResult, "RECOGNIZED");
     camHwSetStatusLed(true);
 
-    if (triggerHub && (forceDispatch || (now - g_lastRecognizedSentMs >= RECOGNIZED_COOLDOWN_MS))) {
+    if (triggerHub && live && now - g_lastRecognizedSentMs >= RECOGNIZED_COOLDOWN_MS) {
       g_lastRecognizedSentMs = now;
       hubDispatched = camNetSendEvent(SmartHomeNet::CAM_EVENT_RECOGNIZED,
                                       static_cast<int16_t>(matchId),
@@ -730,15 +738,16 @@ void handleRecognitionResult() {
     }
     g_unknownStreak++;
 
-    if (g_unknownStreak >= activeCfg.unknownConfirm || forceDispatch) {
+    if (g_unknownStreak >= activeCfg.unknownConfirm) {
       strcpy(displayResult, "UNKNOWN");
       if (triggerHub && activeCfg.armed &&
-          (forceDispatch || (now - g_lastUnknownSentMs >= UNKNOWN_COOLDOWN_MS))) {
+          !g_unknownReported && now - g_lastUnknownSentMs >= UNKNOWN_COOLDOWN_MS) {
         g_lastUnknownSentMs = now;
         hubDispatched = camNetSendEvent(SmartHomeNet::CAM_EVENT_UNKNOWN,
                                         -1,
                                         confPct,
                                         "UNKNOWN");
+        g_unknownReported = hubDispatched;
         hubAction = "INTRUDER_ALARM";
         Serial.printf("[REMOTE] UNKNOWN INTRUDER (streak=%d sim=%.2f) -> Hub Alarm (%s)\n",
                       g_unknownStreak, sim, hubDispatched ? "OK" : "ERR");
@@ -751,10 +760,12 @@ void handleRecognitionResult() {
     }
   } else if (isAligning || faceDetected) {
     g_unknownStreak = 0;
+    g_unknownReported = false;
     camHwSetStatusLed(false);
     strcpy(displayResult, "ALIGNING");
   } else {
     g_unknownStreak = 0;
+    g_unknownReported = false;
     camHwSetStatusLed(false);
     strcpy(displayResult, "NO FACE");
   }
@@ -882,14 +893,6 @@ void handleEnrollAck() {
       snprintf(g_status.enrollMessage, sizeof(g_status.enrollMessage), "%s", errMsg);
     }
     xSemaphoreGive(stateMutex);
-  }
-
-  if (ok && newId >= 0) {
-    g_lastRecognizedSentMs = millis();
-    hubSent = camNetSendEvent(SmartHomeNet::CAM_EVENT_RECOGNIZED,
-                              static_cast<int16_t>(newId),
-                              100,
-                              cleanName);
   }
 
   server.sendHeader("Access-Control-Allow-Origin", "*");
@@ -1137,13 +1140,6 @@ void handleConfig() {
   } else {
     server.send(503, "application/json", "{\"ok\":false}");
   }
-}
-
-void handleTest() {
-  bool ok = server.hasArg("ok") && (server.arg("ok").toInt() != 0);
-  bool sent = ok ? camNetSendEvent(SmartHomeNet::CAM_EVENT_RECOGNIZED, 0, 100, "TEST-USER")
-                 : camNetSendEvent(SmartHomeNet::CAM_EVENT_UNKNOWN, -1, 0, "TEST-UNKNOWN");
-  server.send(200, "application/json", sent ? "{\"sent\":true}" : "{\"sent\":false}");
 }
 
 void handlePreview() {
@@ -1416,8 +1412,6 @@ void handleRoot() {
       </div>
 
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px">
-        <button class="success" onclick="testDoor(1)" style="justify-content:center">Test Door Open</button>
-        <button class="danger" onclick="testDoor(0)" style="justify-content:center">Test Intruder Siren</button>
       </div>
 
       <div class="api-box">
@@ -1532,7 +1526,7 @@ function showToast(msg) {
 function initCamera() {
   const img = document.getElementById('cam');
   const baseHost = window.location.protocol + '//' + window.location.hostname;
-  document.getElementById('api-stream-url').textContent = baseHost + ':81/stream';
+  document.getElementById('api-stream-url').textContent = baseHost + '/stream';
   document.getElementById('api-fb-url').textContent = baseHost + '/api/recognition/result';
 
   img.onload = () => {
@@ -1553,7 +1547,7 @@ function initCamera() {
       if (mjpegFails <= 3) {
         setTimeout(() => {
           if (currentMode === 'mjpeg') {
-            img.src = baseHost + ':81/stream?t=' + Date.now();
+            img.src = baseHost + '/stream?t=' + Date.now();
           }
         }, 600);
       } else {
@@ -1574,7 +1568,7 @@ function setStreamMode(mode) {
     snapshotActive = false;
     btn.textContent = 'Mode: MJPEG';
     pill.textContent = 'STREAMING :81';
-    img.src = window.location.protocol + '//' + window.location.hostname + ':81/stream?t=' + Date.now();
+    img.src = window.location.origin + '/stream?t=' + Date.now();
   } else {
     btn.textContent = 'Mode: Snapshots';
     pill.textContent = 'FAST SNAPSHOT';
@@ -1828,10 +1822,6 @@ async function saveSettings() {
   refreshStatus();
 }
 
-async function testDoor(ok) {
-  await fetch('/api/test?ok=' + ok, { method: 'POST' });
-  showToast(ok ? 'Triggered Valid Door Opening' : 'Triggered Intruder Siren Alert');
-}
 
 initCamera();
 refreshStatus();
@@ -1889,36 +1879,34 @@ void setup() {
   camHwStartStreamServer(STREAM_PORT);
 
   // Dashboard & camera preview routes
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/preview.jpg", HTTP_GET, handlePreview);
-  server.on("/stream", HTTP_GET, []() {
-    String host = server.hostHeader();
-    int colon = host.indexOf(':');
-    if (colon > 0) host = host.substring(0, colon);
-    server.sendHeader("Location", "http://" + host + ":81/stream");
-    server.send(302, "text/plain", "Redirecting to :81/stream");
-  });
+  server.on("/", HTTP_GET, [] { if (camNetAuthorize(server, false)) handleRoot(); });
+  server.on("/preview.jpg", HTTP_GET, [] { if (camNetAuthorize(server, false)) handlePreview(); });
+
 
   // Status, configuration & manual test routes
-  server.on("/api/status", HTTP_GET, handleStatus);
-  server.on("/api/config", HTTP_POST, handleConfig);
-  server.on("/api/test", HTTP_POST, handleTest);
-  server.on("/api/enroll", HTTP_POST, handleEnroll);
-  server.on("/api/enroll/cancel", HTTP_POST, handleEnrollCancel);
-  server.on("/api/enroll/cancel", HTTP_GET, handleEnrollCancel);
-  server.on("/api/delete", HTTP_POST, handleDelete);
-  server.on("/api/clear", HTTP_POST, handleClear);
+  server.on("/api/status", HTTP_GET, [] { if (camNetAuthorize(server, false, true)) handleStatus(); });
+  server.on("/api/config", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleConfig(); });
+  server.on("/api/enroll", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleEnroll(); });
+  server.on("/api/enroll/cancel", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleEnrollCancel(); });
+
+  server.on("/api/delete", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleDelete(); });
+  server.on("/api/clear", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleClear(); });
 
   // Remote Laptop AI feedback & synchronization API
-  server.on("/api/recognition/result", HTTP_POST, handleRecognitionResult);
-  server.on("/api/feedback", HTTP_POST, handleRecognitionResult);
-  server.on("/api/laptop/heartbeat", HTTP_POST, handleLaptopHeartbeat);
-  server.on("/api/laptop/enrolled", HTTP_POST, handleLaptopEnrolled);
-  server.on("/api/enroll/ack", HTTP_POST, handleEnrollAck);
-  server.on("/api/command/ack", HTTP_POST, handleCommandAck);
+  server.on("/api/recognition/result", HTTP_POST, [] { if (camNetAuthorize(server, true)) handleRecognitionResult(); });
+  server.on("/api/feedback", HTTP_POST, [] { if (camNetAuthorize(server, true)) handleRecognitionResult(); });
+  server.on("/api/laptop/heartbeat", HTTP_POST, [] { if (camNetAuthorize(server, true)) handleLaptopHeartbeat(); });
+  server.on("/api/laptop/enrolled", HTTP_POST, [] { if (camNetAuthorize(server, true)) handleLaptopEnrolled(); });
+  server.on("/api/enroll/ack", HTTP_POST, [] { if (camNetAuthorize(server, true)) handleEnrollAck(); });
+  server.on("/api/command/ack", HTTP_POST, [] { if (camNetAuthorize(server, true)) handleCommandAck(); });
   server.onNotFound([]() {
     server.send(404, "text/plain", "Not Found");
   });
+  server.on("/api/security/ota", [] {
+    if (camNetAuthorize(server, false) && (server.method() == HTTP_GET || server.method() == HTTP_POST))
+      SecureOta::handle(server);
+  });
+  camNetBindHttp(server);
   server.begin();
 
   vTaskPrioritySet(nullptr, 1);

@@ -8,7 +8,7 @@ Simulates:
 - OV2640 camera frame capture (240x240 RGB565 / JPEG)
 - 2-stage face detection & 5-point facial landmarks reticle overlay
 - MobileFaceNet S8 recognition & Flash database ("fr" partition)
-- Dual-Path Event Delivery: UDP (simulated ESP-NOW) + HTTP POST to Hub (/api/cam/event)
+- Local UDP models accepted camera events for actuator and telemetry tests.
 """
 
 import sys
@@ -26,7 +26,6 @@ from PIL import Image, ImageDraw, ImageFont
 CAM_HTTP_PORT = 8081
 CAM_STREAM_PORT = 8082
 HUB_UDP_PORT = 9000
-HUB_HTTP_URL = "http://127.0.0.1:8080/api/cam/event"
 
 PACKET_MAGIC = 0x53484331 # "SHC1"
 CAM_SOURCE_FACE = 1
@@ -82,7 +81,7 @@ class FaceCamState:
             self.active_id = face_id
             self.active_similarity = sim
 
-    def send_dual_path_event(self, event_type, match_id, conf, label):
+    def send_event(self, event_type, match_id, conf, label):
         self.seq += 1
         # 1. Path 1: UDP (simulated ESP-NOW packet, 37 bytes)
         if self.udp_enabled:
@@ -95,23 +94,6 @@ class FaceCamState:
             except Exception as e:
                 print(f"[CAM-SIM] UDP ESP-NOW send error: {e}")
 
-        # 2. Path 2: HTTP POST fallback to Hub
-        if event_type != CAM_EVENT_HEARTBEAT:
-            try:
-                import urllib.request
-                payload = json.dumps({
-                    "source": CAM_SOURCE_FACE,
-                    "event": event_type,
-                    "matchId": match_id,
-                    "confidence": conf,
-                    "seq": self.seq,
-                    "label": label
-                }).encode("utf-8")
-                req = urllib.request.Request(HUB_HTTP_URL, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(req, timeout=0.5) as resp:
-                    pass
-            except Exception as e:
-                print(f"[CAM-SIM] HTTP fallback send error: {e}")
 
 g_cam = FaceCamState()
 
@@ -189,15 +171,15 @@ def frame_generator_thread():
         now = time.time()
         if now - last_heartbeat_time >= 5.0:
             last_heartbeat_time = now
-            g_cam.send_dual_path_event(CAM_EVENT_HEARTBEAT, 0, 100, "FACE-CAM")
+            g_cam.send_event(CAM_EVENT_HEARTBEAT, 0, 100, "FACE-CAM")
 
         if now - last_event_time >= 3.0:
             if mode == "RECOGNIZED":
                 last_event_time = now
-                g_cam.send_dual_path_event(CAM_EVENT_RECOGNIZED, face_id, int(sim * 100), name)
+                g_cam.send_event(CAM_EVENT_RECOGNIZED, face_id, int(sim * 100), name)
             elif mode == "UNKNOWN":
                 last_event_time = now
-                g_cam.send_dual_path_event(CAM_EVENT_UNKNOWN, -1, 0, "UNKNOWN")
+                g_cam.send_event(CAM_EVENT_UNKNOWN, -1, 0, "UNKNOWN")
 
         # Maintain ~20 FPS (50 ms frame interval)
         elapsed = time.time() - t0
@@ -235,7 +217,7 @@ class MJPEGStreamHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
 def run_stream_server():
-    server = HTTPServer(("0.0.0.0", CAM_STREAM_PORT), MJPEGStreamHandler)
+    server = HTTPServer(("127.0.0.1", CAM_STREAM_PORT), MJPEGStreamHandler)
     print(f"[CAM-SIM] MJPEG Live Stream Server listening on http://localhost:{CAM_STREAM_PORT}/stream")
     server.serve_forever()
 
@@ -356,9 +338,9 @@ class CamHttpHandler(BaseHTTPRequestHandler):
             face_id = int(qs.get("id", [0])[0])
             g_cam.set_detection_mode(mode, name, face_id)
             if mode == "RECOGNIZED":
-                g_cam.send_dual_path_event(CAM_EVENT_RECOGNIZED, face_id, 96, name)
+                g_cam.send_event(CAM_EVENT_RECOGNIZED, face_id, 96, name)
             elif mode == "UNKNOWN":
-                g_cam.send_dual_path_event(CAM_EVENT_UNKNOWN, -1, 0, "UNKNOWN")
+                g_cam.send_event(CAM_EVENT_UNKNOWN, -1, 0, "UNKNOWN")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -368,7 +350,7 @@ class CamHttpHandler(BaseHTTPRequestHandler):
         elif path == "/api/enroll":
             name = qs.get("name", ["NewUser"])[0]
             new_id = g_cam.enroll_face(name)
-            g_cam.send_dual_path_event(CAM_EVENT_RECOGNIZED, new_id, 99, name)
+            g_cam.send_event(CAM_EVENT_RECOGNIZED, new_id, 99, name)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -402,7 +384,7 @@ def run_face_cam():
     t_stream = threading.Thread(target=run_stream_server, daemon=True)
     t_stream.start()
 
-    server = HTTPServer(("0.0.0.0", CAM_HTTP_PORT), CamHttpHandler)
+    server = HTTPServer(("127.0.0.1", CAM_HTTP_PORT), CamHttpHandler)
     print(f"[CAM-SIM] Virtual Face Cam Web Management Server listening at http://localhost:{CAM_HTTP_PORT}")
     server.serve_forever()
 

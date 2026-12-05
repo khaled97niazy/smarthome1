@@ -19,11 +19,10 @@ import argparse
 import io
 import json
 import os
+import secrets
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -32,94 +31,60 @@ import face_recognition
 import numpy as np
 
 
-class EspCamStreamClient:
-    """HTTP control & MJPEG stream client for the cam_face_stream ESP32-CAM node."""
+from esp_cam_stream_client import EspCamStreamClient
 
-    def __init__(self, cam_ip: str = "192.168.4.101", http_port: int = 80, stream_port: int = 81):
-        self.cam_ip = cam_ip
-        self.base_url = f"http://{cam_ip}:{http_port}"
-        self.stream_url = f"http://{cam_ip}:{stream_port}/stream"
 
-    def _post_json(self, path: str, payload: Optional[dict] = None, timeout: float = 1.5) -> dict:
-        data = json.dumps(payload or {}).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+class FaceLiveness:
+    """A short random head-turn prompt bound to the same recognized identity."""
 
-    def get_status(self, timeout: float = 1.5) -> dict:
-        with urllib.request.urlopen(f"{self.base_url}/api/status", timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+    def __init__(self):
+        self.identity = None
+        self.direction = 0
+        self.started = 0.0
+        self.turned = False
+        self.completed = False
 
-    def send_result(
-        self,
-        result: str,
-        match_id: int = -1,
-        name: str = "---",
-        confidence: float = 0.0,
-        face_detected: bool = False,
-        face_quality: str = "NO_FACE",
-        box: Optional[List[int]] = None,
-        inference_ms: int = 0,
-        laptop_model: str = "Laptop-AI",
-        trigger_hub: bool = True,
-        force: bool = False,
-    ) -> dict:
-        payload = {
-            "result": result,
-            "matchId": int(match_id),
-            "name": name,
-            "confidence": float(confidence),
-            "faceDetected": bool(face_detected),
-            "faceQuality": face_quality,
-            "box": box or [0, 0, 0, 0],
-            "inferenceMs": int(inference_ms),
-            "laptopModel": laptop_model,
-            "triggerHub": bool(trigger_hub),
-            "force": bool(force),
-        }
-        return self._post_json("/api/recognition/result", payload)
-
-    def sync_enrolled(self, enrolled: List[Dict[str, object]]) -> dict:
-        return self._post_json("/api/laptop/enrolled", {"enrolled": enrolled})
-
-    def ack_enroll(self, ok: bool, face_id: int, name: str, msg: str = "") -> dict:
-        return self._post_json(
-            "/api/enroll/ack",
-            {"ok": bool(ok), "id": int(face_id), "name": name, "msg": msg},
-        )
-
-    def ack_command(self, seq: int) -> dict:
-        return self._post_json("/api/command/ack", {"seq": int(seq)})
-
-    def iter_mjpeg_frames(self, timeout: float = 5.0):
-        """Yield raw JPEG byte buffers from the ESP32-CAM multipart MJPEG stream."""
-        req = urllib.request.Request(self.stream_url)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            buf = bytearray()
-            while True:
-                chunk = resp.read(8192)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                while True:
-                    soi = buf.find(b"\xff\xd8")
-                    if soi < 0:
-                        if len(buf) > 65536:
-                            del buf[:-2]
-                        break
-                    eoi = buf.find(b"\xff\xd9", soi + 2)
-                    if eoi < 0:
-                        if soi > 0:
-                            del buf[:soi]
-                        break
-                    jpg = bytes(buf[soi : eoi + 2])
-                    del buf[: eoi + 2]
-                    yield jpg
+    def observe(self, frame: np.ndarray, verdict: dict) -> bool:
+        if verdict.get("result") != "recognized":
+            self.identity = None
+            self.completed = False
+            return False
+        top_left_right_bottom = verdict.get("box")
+        if not top_left_right_bottom or len(top_left_right_bottom) != 4:
+            return False
+        left, top, right, bottom = map(int, top_left_right_bottom)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        landmarks = face_recognition.face_landmarks(rgb, [(top, right, bottom, left)], model="small")
+        if not landmarks:
+            return False
+        marks = landmarks[0]
+        eyes = sorted(sum(x for x, _ in marks[key]) / len(marks[key]) for key in ("left_eye", "right_eye"))
+        span = eyes[1] - eyes[0]
+        if span < 14:
+            return False
+        nose = marks["nose_tip"][0][0]
+        offset = (nose - sum(eyes) / 2) / span
+        now = time.monotonic()
+        identity = verdict.get("matchId")
+        if identity != self.identity or (not self.completed and now - self.started > 6.5):
+            self.identity = None
+            if abs(offset) > 0.10:
+                return False
+            self.identity = identity
+            self.direction = secrets.choice((-1, 1))
+            self.started = now
+            self.turned = False
+            self.completed = False
+            print("Liveness check: turn toward the " + ("left" if self.direction < 0 else "right") + " of the image.")
+        if self.completed:
+            return False
+        if not self.turned and offset * self.direction >= 0.19:
+            self.turned = True
+            print("Liveness check: face the camera again.")
+        if self.turned and abs(offset) < 0.10:
+            self.completed = True
+            return True
+        return False
 
 
 class FastFaceEngine:
@@ -224,8 +189,14 @@ class FastFaceEngine:
                 "matchId": -1,
             }
 
-        # Select the largest face in view
-        top, right, bottom, left = max(boxes, key=lambda b: (b[2] - b[0]) * (b[1] - b[3]))
+        if len(boxes) > 1:
+            return {
+                "result": "aligning", "faceDetected": True, "faceQuality": "MULTIPLE_FACES",
+                "box": [0, 0, 0, 0], "inferenceMs": infer_ms, "name": "---",
+                "confidence": 0.0, "matchId": -1,
+            }
+
+        top, right, bottom, left = boxes[0]
         # Clamp to frame boundaries
         top = max(0, min(h - 1, top))
         bottom = max(0, min(h - 1, bottom))
@@ -452,6 +423,7 @@ class LaptopFaceBridge:
         last_verdict = {"result": "no_face", "faceDetected": False}
         current_bgr = None
 
+        liveness = FaceLiveness()
         try:
             while not self._stop.is_set():
                 with self._jpg_lock:
@@ -468,6 +440,7 @@ class LaptopFaceBridge:
 
                 # Run multi-scale AI face recognition
                 verdict = self.engine.analyze_frame(current_bgr)
+                liveness_verified = liveness.observe(current_bgr, verdict)
                 last_verdict = verdict
 
                 now = time.time()
@@ -485,9 +458,9 @@ class LaptopFaceBridge:
                     (now - self.last_feedback_time >= 2.0)
                 )
 
-                if should_send:
+                if should_send or liveness_verified:
                     try:
-                        self.client.send_result(
+                        feedback = self.client.send_result(
                             result=result_str,
                             match_id=verdict.get("matchId", -1),
                             name=verdict.get("name", "---"),
@@ -497,11 +470,12 @@ class LaptopFaceBridge:
                             box=verdict.get("box", [0, 0, 0, 0]),
                             inference_ms=verdict.get("inferenceMs", 0),
                             laptop_model="Laptop-Dlib-ResNet",
+                            liveness_verified=liveness_verified,
                         )
                         self.last_feedback_time = now
                         self.last_result_sent = result_str
 
-                        if result_str == "recognized":
+                        if result_str == "recognized" and feedback.get("hubDispatched"):
                             print(f"[AI-MATCH] RECOGNIZED: {verdict.get('name')} ({int(verdict.get('confidence', 0)*100)}%) -> Door Unlocked!")
                         elif result_str == "unknown":
                             print(f"[AI-MATCH] UNKNOWN PERSON DETECTED -> Intruder Siren Triggered")
@@ -555,17 +529,19 @@ class LaptopFaceBridge:
 
 def main():
     parser = argparse.ArgumentParser(description="High-Speed Laptop Face Recognition Bridge for ESP32-CAM")
-    parser.add_argument("--ip", default="192.168.4.101", help="ESP32-CAM IP address (default: 192.168.4.101)")
-    parser.add_argument("--http-port", type=int, default=80, help="ESP32-CAM HTTP control port (default: 80)")
-    parser.add_argument("--stream-port", type=int, default=81, help="ESP32-CAM MJPEG stream port (default: 81)")
-    parser.add_argument("--faces-dir", default=os.path.join(os.path.dirname(__file__), "known_faces"),
+    parser.add_argument("--gateway", default="https://camera.home.arpa", help="Camera HTTPS gateway")
+    parser.add_argument("--ca-file", help="CA certificate for the camera gateway")
+    parser.add_argument("--faces-dir", required=True,
                         help="Directory containing <Name>.jpg photos of authorized persons")
     parser.add_argument("--thresh", type=float, default=0.58,
                         help="Euclidean face distance threshold (default: 0.58, lower=stricter)")
     parser.add_argument("--no-gui", action="store_true", help="Run in headless background mode without OpenCV window")
     args = parser.parse_args()
 
-    client = EspCamStreamClient(args.ip, args.http_port, args.stream_port)
+    api_key = os.environ.get("SMARTHOME_BRIDGE_KEY", "")
+    if len(api_key) < 32:
+        parser.error("Set SMARTHOME_BRIDGE_KEY to the provisioned bridge key.")
+    client = EspCamStreamClient(args.gateway, api_key, args.ca_file)
     engine = FastFaceEngine(args.faces_dir, distance_thresh=args.thresh)
     bridge = LaptopFaceBridge(client, engine, show_gui=not args.no_gui)
 

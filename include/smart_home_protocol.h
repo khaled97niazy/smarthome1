@@ -8,7 +8,7 @@
 namespace SmartHomeNet {
 
 constexpr char AP_SSID[] = "SmartHome-Net";
-constexpr char AP_PASS[] = "smarthome123";
+
 constexpr uint8_t WIFI_CHANNEL = 1;
 
 // Static IPs on the Main Hub's SoftAP subnet (192.168.4.0/24)
@@ -17,7 +17,7 @@ constexpr uint8_t FACE_CAM_IP[4] = {192, 168, 4, 101};
 constexpr uint8_t PLATE_CAM_IP[4] = {192, 168, 4, 102};
 constexpr uint8_t SUBNET_MASK[4] = {255, 255, 255, 0};
 
-constexpr uint32_t PACKET_MAGIC = 0x53484331; // "SHC1"
+constexpr uint32_t PACKET_MAGIC = 0x53484332; // "SHC2"
 
 enum CamSource : uint8_t {
   CAM_SOURCE_FACE = 1,
@@ -28,7 +28,18 @@ enum CamEventType : uint8_t {
   CAM_EVENT_RECOGNIZED = 1,
   CAM_EVENT_UNKNOWN = 2,
   CAM_EVENT_HEARTBEAT = 3,
+  CAM_EVENT_GUEST_QR = 4,
 };
+
+enum PacketStage : uint8_t {
+  CHALLENGE_REQUEST = 1,
+  CHALLENGE_REPLY = 2,
+  EVENT_PROOF = 3,
+};
+
+constexpr size_t CAM_LABEL_SIZE = 70;
+constexpr char GUEST_PREFIX[] = "SG1:";
+constexpr size_t GUEST_TOKEN_LENGTH = 68;
 
 struct __attribute__((packed)) CamEventPacket {
   uint32_t magic;
@@ -37,7 +48,12 @@ struct __attribute__((packed)) CamEventPacket {
   int16_t matchId;    // Enrolled ID / plate index, or -1 if unknown
   uint8_t confidence; // 0-100%
   uint32_t seq;
-  char label[24];     // Null-terminated name, ID, or plate string
+  char label[CAM_LABEL_SIZE];
+  uint8_t stage;
+  uint8_t challenge[16];
+  uint8_t tag[32];
 };
+
+static_assert(sizeof(CamEventPacket) == 132, "Camera wire format changed");
 
 } // namespace SmartHomeNet

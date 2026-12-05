@@ -1,3 +1,4 @@
+#include "secure_ota.h"
 // Smart Home Camera 1 — On-Device Face Detection & Recognition (HW-297 / ESP32-CAM)
 // Runs 2-stage ESP-DL face detection (MSR01 + MNP01) and MobileFaceNet S8 recognition
 // locally on the ESP32-CAM, persists enrolled faces to the "fr" Flash partition, hosts a
@@ -29,6 +30,8 @@
 
 #include "cam_hw.h"
 #include "cam_net.h"
+#include "guest_qr.h"
+#include <esp_system.h>
 #include "smart_home_json.h"
 #include "smart_home_protocol.h"
 
@@ -752,6 +755,13 @@ void faceWorkerTask(void * /*param*/) {
   int unknownStreak = 0;
   unsigned long lastRecognizedSentMs = 0;
   unsigned long lastUnknownSentMs = 0;
+  bool unknownReported = false;
+  int livenessId = -1;
+  int turnDirection = 0;
+  bool turnSeen = false;
+  unsigned long challengeStarted = 0;
+  unsigned long lastSingleFace = 0;
+  bool livenessSent = false;
 
   // ESP-WHO temporal face tracking state to skip redundant MobileFaceNet passes
   int trackedId = -1;
@@ -867,6 +877,14 @@ void faceWorkerTask(void * /*param*/) {
     float sceneLuma = g_aiSceneLuma;
     unsigned long tStart = millis();
 
+    camera_fb_t qrFrame = {};
+    qrFrame.buf = g_aiFrameBuf;
+    qrFrame.len = static_cast<size_t>(frameW) * frameH * 2;
+    qrFrame.width = frameW;
+    qrFrame.height = frameH;
+    qrFrame.format = PIXFORMAT_RGB565;
+    const bool qrInView = !enrollActive && guestQrObserve(qrFrame);
+
     std::vector<int> imgShape = {frameH, frameW, 3};
     std::list<dl::detect::result_t> &candidates =
         s1.infer(reinterpret_cast<uint16_t *>(g_aiFrameBuf), imgShape);
@@ -917,7 +935,7 @@ void faceWorkerTask(void * /*param*/) {
     bool enrollAttempted = false;
     FaceGateStatus faceGate = FACE_GATE_TOO_FAR;
 
-    if (bestFace) {
+    if (bestFace && !qrInView) {
       faceBox[0] = constrain(bestFace->box[0], 0, frameW - 1);
       faceBox[1] = constrain(bestFace->box[1], 0, frameH - 1);
       faceBox[2] = constrain(bestFace->box[2], 0, frameW - 1);
@@ -965,10 +983,6 @@ void faceWorkerTask(void * /*param*/) {
             trackedArea = bestArea;
             lastFullRecogMs = millis();
             lastRecognizedSentMs = lastFullRecogMs;
-            camNetSendEvent(SmartHomeNet::CAM_EVENT_RECOGNIZED,
-                            static_cast<int16_t>(enrolledNewId),
-                            100,
-                            matchedName);
           }
           unknownStreak = 0;
         }
@@ -977,7 +991,7 @@ void faceWorkerTask(void * /*param*/) {
         int dcx = abs(faceCenterX - trackedCx);
         int dcy = abs(faceCenterY - trackedCy);
         long areaDiff = labs(bestArea - trackedArea);
-        bool canReuseTrack = (trackedId >= 0) &&
+        bool canReuseTrack = (trackedId >= 0) && livenessId < 0 &&
                              (now - lastFullRecogMs < 1800) &&
                              (dcx < 36 && dcy < 36) &&
                              (trackedArea > 0 && areaDiff * 3 < trackedArea);
@@ -1020,22 +1034,40 @@ void faceWorkerTask(void * /*param*/) {
 
         uint8_t confPct = static_cast<uint8_t>(constrain(lroundf(similarity * 100.0f), 0L, 100L));
 
+        const int eyeSpan = abs(landmarks[6] - landmarks[0]);
+        const float noseOffset = eyeSpan > 0 ?
+            (landmarks[4] - 0.5f * (landmarks[0] + landmarks[6])) / eyeSpan : 0;
+        if (results.size() != 1 || (lastSingleFace && now - lastSingleFace > 1600) ||
+            (!livenessSent && challengeStarted && now - challengeStarted > 6500)) {
+          livenessId = -1;
+          turnSeen = false;
+          livenessSent = false;
+        }
+        lastSingleFace = now;
+        if (livenessId >= 0 && !livenessSent && results.size() == 1 && eyeSpan >= 14 &&
+            turnDirection * noseOffset > 0.19f) turnSeen = true;
+
         if (matchedId >= 0) {
           unknownStreak = 0;
+          unknownReported = false;
           overlayState = matchedId;
-          snprintf(resultLabel, sizeof(resultLabel), "RECOGNIZED");
           camHwSetStatusLed(true);
-
-          if (now - lastRecognizedSentMs >= RECOGNIZED_COOLDOWN_MS) {
-            lastRecognizedSentMs = now;
-            camNetSendEvent(SmartHomeNet::CAM_EVENT_RECOGNIZED,
-                            static_cast<int16_t>(matchedId),
-                            confPct,
-                            matchedName);
-            Serial.printf("[FACE] RECOGNIZED id=%d name=\"%s\" sim=%.2f\n",
-                          matchedId, matchedName, similarity);
+          if (livenessId != matchedId && results.size() == 1 && fabsf(noseOffset) < 0.10f) {
+            livenessId = matchedId;
+            turnDirection = (esp_random() & 1) ? 1 : -1;
+            challengeStarted = now;
+            turnSeen = false;
+            livenessSent = false;
           }
-        } else if (faceGate != FACE_GATE_READY) {
+          if (livenessId == matchedId && turnSeen && !livenessSent &&
+              fabsf(noseOffset) < 0.10f && now - lastRecognizedSentMs >= RECOGNIZED_COOLDOWN_MS) {
+            lastRecognizedSentMs = now;
+            livenessSent = camNetSendEvent(SmartHomeNet::CAM_EVENT_RECOGNIZED,
+                            static_cast<int16_t>(matchedId), confPct, matchedName);
+          }
+          snprintf(resultLabel, sizeof(resultLabel), "%s", livenessSent ? "RECOGNIZED" :
+              turnSeen ? "LOOK STRAIGHT" : turnDirection < 0 ? "TURN LEFT ON SCREEN" : "TURN RIGHT ON SCREEN");
+        } else if (faceGate != FACE_GATE_READY || livenessId >= 0) {
           // Face detected, but not yet clear/centered: skip MobileFaceNet & guide user
           overlayState = 0;
           camHwSetStatusLed(false);
@@ -1047,9 +1079,9 @@ void faceWorkerTask(void * /*param*/) {
           if (unknownStreak >= activeCfg.unknownConfirm) {
             overlayState = -2;
             snprintf(resultLabel, sizeof(resultLabel), "UNKNOWN");
-            if (activeCfg.armed && (now - lastUnknownSentMs >= UNKNOWN_COOLDOWN_MS)) {
+            if (activeCfg.armed && !unknownReported && (now - lastUnknownSentMs >= UNKNOWN_COOLDOWN_MS)) {
               lastUnknownSentMs = now;
-              camNetSendEvent(SmartHomeNet::CAM_EVENT_UNKNOWN, -1, confPct, "UNKNOWN");
+              unknownReported = camNetSendEvent(SmartHomeNet::CAM_EVENT_UNKNOWN, -1, confPct, "UNKNOWN");
               Serial.printf("[FACE] UNKNOWN INTRUDER ALERT (sim=%.2f streak=%d)\n",
                             similarity, unknownStreak);
             }
@@ -1061,7 +1093,11 @@ void faceWorkerTask(void * /*param*/) {
       }
     } else {
       unknownStreak = 0;
+      unknownReported = false;
       trackedId = -1;
+      livenessId = -1;
+      turnSeen = false;
+      livenessSent = false;
       camHwSetStatusLed(false);
     }
 
@@ -1502,8 +1538,6 @@ void handleRoot() {
       </div>
 
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px">
-        <button class="success" onclick="testDoor(1)" style="justify-content:center">Test Door Open</button>
-        <button class="danger" onclick="testDoor(0)" style="justify-content:center">Test Intruder Siren</button>
       </div>
     </div>
 
@@ -1629,7 +1663,7 @@ function showToast(msg) {
 // Live Stream Handling
 function initCamera() {
   const img = document.getElementById('cam');
-  const streamUrl = window.location.protocol + '//' + window.location.hostname + ':81/stream';
+  const streamUrl = window.location.origin + '/stream';
 
   img.onload = () => {
     mjpegFails = 0;
@@ -1649,7 +1683,7 @@ function initCamera() {
       if (mjpegFails <= 3) {
         setTimeout(() => {
           if (currentMode === 'mjpeg') {
-            img.src = window.location.protocol + '//' + window.location.hostname + ':81/stream?t=' + Date.now();
+            img.src = window.location.origin + '/stream?t=' + Date.now();
           }
         }, 600);
       } else {
@@ -1672,7 +1706,7 @@ function setStreamMode(mode) {
     snapshotActive = false;
     btn.textContent = 'Mode: MJPEG';
     pill.textContent = 'STREAMING :81';
-    img.src = window.location.protocol + '//' + window.location.hostname + ':81/stream?t=' + Date.now();
+    img.src = window.location.origin + '/stream?t=' + Date.now();
   } else {
     btn.textContent = 'Mode: Snapshots';
     pill.textContent = 'FAST SNAPSHOT';
@@ -1822,6 +1856,13 @@ async function refreshStatus() {
         qPill.className = 'hud-pill badge ok';
         guideBanner.textContent = 'Hold steady...';
       }
+    }
+
+    if (!d.enrollPending && ['TURN LEFT ON SCREEN', 'TURN RIGHT ON SCREEN', 'LOOK STRAIGHT'].includes(d.lastResult)) {
+      qPill.textContent = 'LIVENESS CHECK';
+      qPill.className = 'hud-pill badge warn';
+      guideBanner.textContent = d.lastResult === 'LOOK STRAIGHT' ? 'Face the camera again' :
+        (d.lastResult === 'TURN LEFT ON SCREEN' ? 'Turn toward the left of the preview' : 'Turn toward the right of the preview');
     }
 
     // Recognition result
@@ -1991,10 +2032,6 @@ async function saveSettings() {
   refreshStatus();
 }
 
-async function testDoor(ok) {
-  await fetch('/api/test?ok=' + ok, { method: 'POST' });
-  showToast(ok ? 'Triggered Valid Door Opening' : 'Triggered Intruder Siren Alert');
-}
 
 // Start live systems
 initCamera();
@@ -2161,13 +2198,6 @@ void handleConfig() {
   }
 }
 
-void handleTest() {
-  bool ok = server.hasArg("ok") && (server.arg("ok").toInt() != 0);
-  bool sent = ok ? camNetSendEvent(SmartHomeNet::CAM_EVENT_RECOGNIZED, 0, 100, "TEST-USER")
-                 : camNetSendEvent(SmartHomeNet::CAM_EVENT_UNKNOWN, -1, 0, "TEST-UNKNOWN");
-  server.send(200, "application/json", sent ? "{\"sent\":true}" : "{\"sent\":false}");
-}
-
 } // namespace
 
 void setup() {
@@ -2218,23 +2248,21 @@ void setup() {
   camHwStartStreamServer(STREAM_PORT);
 
   // HTTP Web Server routes on port 80
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/preview.jpg", HTTP_GET, handlePreview);
-  server.on("/stream", HTTP_GET, []() {
-    String host = server.hostHeader();
-    int colon = host.indexOf(':');
-    if (colon > 0) host = host.substring(0, colon);
-    server.sendHeader("Location", "http://" + host + ":81/stream");
-    server.send(302, "text/plain", "Redirecting to :81/stream");
+  server.on("/", HTTP_GET, [] { if (camNetAuthorize(server, false)) handleRoot(); });
+  server.on("/preview.jpg", HTTP_GET, [] { if (camNetAuthorize(server, false)) handlePreview(); });
+
+  server.on("/api/status", HTTP_GET, [] { if (camNetAuthorize(server, false)) handleStatus(); });
+  server.on("/api/enroll", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleEnroll(); });
+  server.on("/api/enroll/cancel", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleEnrollCancel(); });
+
+  server.on("/api/delete", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleDelete(); });
+  server.on("/api/clear", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleClear(); });
+  server.on("/api/config", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleConfig(); });
+  server.on("/api/security/ota", [] {
+    if (camNetAuthorize(server, false) && (server.method() == HTTP_GET || server.method() == HTTP_POST))
+      SecureOta::handle(server);
   });
-  server.on("/api/status", HTTP_GET, handleStatus);
-  server.on("/api/enroll", HTTP_POST, handleEnroll);
-  server.on("/api/enroll/cancel", HTTP_POST, handleEnrollCancel);
-  server.on("/api/enroll/cancel", HTTP_GET, handleEnrollCancel);
-  server.on("/api/delete", HTTP_POST, handleDelete);
-  server.on("/api/clear", HTTP_POST, handleClear);
-  server.on("/api/config", HTTP_POST, handleConfig);
-  server.on("/api/test", HTTP_POST, handleTest);
+  camNetBindHttp(server);
   server.begin();
 
   // ESP-WHO style dual-core split:

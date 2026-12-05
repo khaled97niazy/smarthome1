@@ -1,3 +1,4 @@
+#include "secure_ota.h"
 // Smart Home Camera 2 — On-Device Car License Plate, QR Code & Barcode Recognition (HW-297 / ESP32-CAM)
 // Runs 100% locally on the ESP32-CAM (no PC/cloud):
 //   - QR Code decoder (PSRAM-backed quirc) + 1D Barcode decoder (Code 128 & Code 39)
@@ -1284,8 +1285,8 @@ void setup() {
   // camHwStartStreamServer(STREAM_PORT);
 
   // HTTP Web Server routes on port 80
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/preview.jpg", HTTP_GET, handlePreview);
+  server.on("/", HTTP_GET, [] { if (camNetAuthorize(server, false)) handleRoot(); });
+  server.on("/preview.jpg", HTTP_GET, [] { if (camNetAuthorize(server, false)) handlePreview(); });
   server.on("/stream", HTTP_GET, []() {
     String host = server.hostHeader();
     int colon = host.indexOf(':');
@@ -1293,12 +1294,17 @@ void setup() {
     server.sendHeader("Location", "http://" + host + ":81/stream");
     server.send(302, "text/plain", "Redirecting to :81/stream");
   });
-  server.on("/api/status", HTTP_GET, handleStatus);
-  server.on("/api/add", HTTP_POST, handleAddPlate);
-  server.on("/api/delete", HTTP_POST, handleDeletePlate);
-  server.on("/api/clear", HTTP_POST, handleClearPlates);
-  server.on("/api/config", HTTP_POST, handleConfig);
-  server.on("/api/test", HTTP_POST, handleTest);
+  server.on("/api/status", HTTP_GET, [] { if (camNetAuthorize(server, false)) handleStatus(); });
+  server.on("/api/add", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleAddPlate(); });
+  server.on("/api/delete", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleDeletePlate(); });
+  server.on("/api/clear", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleClearPlates(); });
+  server.on("/api/config", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleConfig(); });
+  server.on("/api/test", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleTest(); });
+  server.on("/api/security/ota", [] {
+    if (camNetAuthorize(server, false) && (server.method() == HTTP_GET || server.method() == HTTP_POST))
+      SecureOta::handle(server);
+  });
+  camNetBindHttp(server);
   server.begin();
 
   vTaskPrioritySet(nullptr, 2);

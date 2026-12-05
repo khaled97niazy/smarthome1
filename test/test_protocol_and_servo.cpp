@@ -53,7 +53,7 @@ void test_servo_stepping() {
 }
 
 void test_cam_event_packet_size_and_packing() {
-  TEST_ASSERT_EQUAL_UINT32(37, sizeof(SmartHomeNet::CamEventPacket));
+  TEST_ASSERT_EQUAL_UINT32(132, sizeof(SmartHomeNet::CamEventPacket));
 
   SmartHomeNet::CamEventPacket pkt = {};
   pkt.magic = SmartHomeNet::PACKET_MAGIC;
@@ -64,7 +64,7 @@ void test_cam_event_packet_size_and_packing() {
   pkt.seq = 42;
   strncpy(pkt.label, "Khaled", sizeof(pkt.label) - 1);
 
-  TEST_ASSERT_EQUAL_UINT32(0x53484331, pkt.magic);
+  TEST_ASSERT_EQUAL_UINT32(0x53484332, pkt.magic);
   TEST_ASSERT_EQUAL_UINT8(SmartHomeNet::CAM_SOURCE_FACE, pkt.source);
   TEST_ASSERT_EQUAL_UINT8(SmartHomeNet::CAM_EVENT_RECOGNIZED, pkt.event);
   TEST_ASSERT_EQUAL_INT16(3, pkt.matchId);
