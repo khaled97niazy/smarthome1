@@ -3,6 +3,7 @@
 #include <WebServer.h>
 #include <Preferences.h>
 #include <atomic>
+#include <cstring>
 
 #if defined(CONFIG_SECURE_SIGNED_ON_UPDATE) && defined(CONFIG_SECURE_BOOT) && \
     defined(CONFIG_NVS_ENCRYPTION) && defined(CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE)
@@ -11,6 +12,7 @@
 #include <esp_https_ota.h>
 #include <esp_ota_ops.h>
 #include <esp_secure_boot.h>
+#include <time.h>
 #define GATE_SIGNED_OTA 1
 #endif
 
@@ -18,10 +20,11 @@ namespace SecureOta {
 
 #ifdef GATE_SIGNED_OTA
 struct State {
-  enum Status { Idle, Downloading, Staged, Failed };
+  enum Status { Idle, Downloading, Staged, Failed, Incompatible };
   std::atomic<Status> status{Idle};
   String url;
   String ca;
+  const char *project = nullptr;
 };
 
 inline State &state() {
@@ -46,6 +49,19 @@ inline void download(void *) {
   esp_https_ota_handle_t handle = nullptr;
   bool staged = false;
   if (esp_https_ota_begin(&config, &handle) == ESP_OK) {
+    esp_app_desc_t image = {};
+    if (esp_https_ota_get_img_desc(handle, &image) != ESP_OK) {
+      esp_https_ota_abort(handle);
+      update.status.store(State::Failed);
+      vTaskDelete(nullptr);
+      return;
+    }
+    if (strncmp(image.project_name, update.project, sizeof(image.project_name)) != 0) {
+      esp_https_ota_abort(handle);
+      update.status.store(State::Incompatible);
+      vTaskDelete(nullptr);
+      return;
+    }
     esp_err_t result;
     do {
       result = esp_https_ota_perform(handle);
@@ -61,7 +77,7 @@ inline void download(void *) {
 }
 #endif
 
-inline void handle(WebServer &server) {
+inline void handle(WebServer &server, const char *project) {
 #ifdef GATE_SIGNED_OTA
   const auto *running = esp_ota_get_running_partition();
   const auto *target = esp_ota_get_next_update_partition(nullptr);
@@ -69,11 +85,17 @@ inline void handle(WebServer &server) {
     server.send(503, "text/plain", "This device requires secure provisioning and an inactive OTA slot.");
     return;
   }
+  const auto *installed = esp_ota_get_app_description();
+  if (!installed || strncmp(installed->project_name, project, sizeof(installed->project_name)) != 0) {
+    server.send(503, "text/plain", "This firmware was built without the expected OTA project identity.");
+    return;
+  }
   auto &update = state();
   if (server.method() == HTTP_GET) {
     const auto status = update.status.load();
     server.send(200, "text/plain", status == State::Downloading ? "Downloading" :
-      status == State::Staged ? "Staged" : status == State::Failed ? "Failed" : "Idle");
+      status == State::Staged ? "Staged" : status == State::Failed ? "Failed" :
+      status == State::Incompatible ? "Firmware belongs to a different device role" : "Idle");
     return;
   }
   if (server.arg("action") == "confirm") {
@@ -99,6 +121,12 @@ inline void handle(WebServer &server) {
     server.send(409, "text/plain", "Update operation unavailable.");
     return;
   }
+  if (time(nullptr) < 1704067200) {
+    server.send(503, "text/plain", "Wait for synchronized time before staging a TLS update.");
+    return;
+  }
+  update.url.clear();
+  update.ca.clear();
   Preferences configuration;
   if (configuration.begin("gate-sec", true)) {
     update.url = configuration.getString("otaurl");
@@ -116,6 +144,7 @@ inline void handle(WebServer &server) {
     server.send(503, "text/plain", "Provision a trusted update URL and CA before staging.");
     return;
   }
+  update.project = project;
   update.status.store(State::Downloading);
   if (xTaskCreate(download, "secure-ota", 8192, nullptr, 1, nullptr) != pdPASS) {
     update.status.store(State::Failed);
@@ -124,6 +153,7 @@ inline void handle(WebServer &server) {
   }
   server.send(202, "text/plain", "Checking and downloading signed firmware.");
 #else
+  (void)project;
   server.send(503, "text/plain", "Signed OTA requires a security-enabled ESP-IDF build.");
 #endif
 }

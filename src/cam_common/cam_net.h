@@ -10,7 +10,8 @@ void camNetLoop();
 bool camNetSendEvent(SmartHomeNet::CamEventType event,
                      int16_t matchId,
                      uint8_t confidence,
-                     const char *label);
+                     const char *label,
+                     bool *proofQueued = nullptr);
 
 bool camNetHubConnected();
 bool camNetFallbackApActive();

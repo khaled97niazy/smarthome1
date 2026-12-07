@@ -5,8 +5,30 @@
 smart-home.home.arpa {
 	tls internal
 	header Cache-Control "no-store"
-	reverse_proxy 192.168.4.1:80 {
-		header_up X-Gate-Gateway {$SMARTHOME_GATEWAY_KEY}
+	handle /api/cam/1/preview.jpg {
+		route {
+			forward_auth 192.168.4.1:80 {
+				uri /api/security/view
+				header_up X-Gate-Gateway {$SMARTHOME_GATEWAY_KEY}
+			}
+			rewrite * /preview.jpg
+			reverse_proxy 192.168.4.101:80 {
+				header_up X-Camera-Key {$SMARTHOME_CAMERA_KEY}
+				header_up -Authorization
+				header_up -X-Gate-Gateway
+				header_up -X-Bridge-Key
+				transport http {
+					dial_timeout 500ms
+					response_header_timeout 2s
+				}
+			}
+		}
+	}
+
+	handle {
+		reverse_proxy 192.168.4.1:80 {
+			header_up X-Gate-Gateway {$SMARTHOME_GATEWAY_KEY}
+		}
 	}
 }
 

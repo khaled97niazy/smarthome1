@@ -816,18 +816,14 @@ const char *eventTypeName(uint8_t ev) {
 // ---------------------------------------------------------------------------
 void handleCamEvent(const IncomingCamPacket &item, unsigned long now) {
   const auto &pkt = item.pkt;
-  CamNodeTelemetry *telemetry = nullptr;
-  const char *srcName = "UNKNOWN";
-
-  if (pkt.source == SmartHomeNet::CAM_SOURCE_FACE) {
-    telemetry = &faceCamState;
-    srcName = "FACE-CAM";
-  } else if (pkt.source == SmartHomeNet::CAM_SOURCE_PLATE) {
-    // Car plate camera is disabled; RFID controls the car gate
-    return;
-  } else {
+  // The plate camera reports connectivity for bench diagnostics. RFID owns car-gate access.
+  if (pkt.source == SmartHomeNet::CAM_SOURCE_PLATE) {
+    plateCamState.seen = true;
+    plateCamState.lastSeenMs = now;
     return;
   }
+  if (pkt.source != SmartHomeNet::CAM_SOURCE_FACE) return;
+  auto *telemetry = &faceCamState;
 
   telemetry->seen = true;
   telemetry->lastSeenMs = now;
@@ -891,92 +887,6 @@ void handleCamEvent(const IncomingCamPacket &item, unsigned long now) {
     snprintf(logMsg, sizeof(logMsg), "INTRUDER ALERT: Unrecognized face detected!");
     addEventLog("danger", logMsg);
   }
-}
-
-// ---------------------------------------------------------------------------
-// Camera Image Proxy (Forward frames from camera nodes on SoftAP to client)
-// ---------------------------------------------------------------------------
-void handleCamProxy(int camNum) {
-  if (camNum != 1) {
-    server.send(404, "text/plain", "Plate camera disabled (RFID in use)");
-    return;
-  }
-  unsigned long now = millis();
-  bool faceOnline = faceCamState.seen && (now - faceCamState.lastSeenMs <= CAM_ONLINE_TIMEOUT_MS);
-  if (!faceOnline) {
-    server.send(503, "text/plain", "Face camera offline (no telemetry)");
-    return;
-  }
-
-  const char *host = "192.168.4.101";
-  WiFiClient client;
-  if (!client.connect(host, 80, 200)) {
-    server.send(503, "text/plain", "Face camera unreachable");
-    return;
-  }
-
-  client.print("GET /preview.jpg HTTP/1.1\r\nHost: ");
-  client.print(host);
-  client.print("\r\nX-Camera-Key: ");
-  client.print(GateSecurity::cameraServiceKey());
-  client.print("\r\nConnection: close\r\n\r\n");
-
-  unsigned long startMs = millis();
-  while (!client.available() && (millis() - startMs < 250)) {
-    delay(5);
-  }
-  if (!client.available()) {
-    client.stop();
-    server.send(504, "text/plain", "Face camera timeout");
-    return;
-  }
-
-  String statusLine = client.readStringUntil('\n');
-  if (!statusLine.startsWith("HTTP/1.1 200") && !statusLine.startsWith("HTTP/1.0 200")) {
-    client.stop();
-    server.send(502, "text/plain", "Camera HTTP error");
-    return;
-  }
-
-  int contentLength = 0;
-  while (client.connected() && (millis() - startMs < 500)) {
-    String line = client.readStringUntil('\n');
-    line.trim();
-    if (line.length() == 0) break; // End of HTTP headers
-    if (line.startsWith("Content-Length:") || line.startsWith("content-length:")) {
-      contentLength = line.substring(15).toInt();
-    }
-  }
-
-  if (contentLength <= 0 || contentLength > 100000) {
-    client.stop();
-    server.send(502, "text/plain", "Invalid image payload");
-    return;
-  }
-
-  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-  server.sendHeader("Access-Control-Allow-Origin", "*");
-  server.setContentLength(contentLength);
-  server.send(200, "image/jpeg", "");
-
-  WiFiClient webClient = server.client();
-  uint8_t buf[1024];
-  int remaining = contentLength;
-  while (remaining > 0 && client.connected() && (millis() - startMs < 1200)) {
-    int toRead = min(remaining, static_cast<int>(sizeof(buf)));
-    int bytesRead = client.read(buf, toRead);
-    if (bytesRead > 0) {
-      webClient.write(buf, bytesRead);
-      remaining -= bytesRead;
-    } else {
-      delay(1);
-    }
-    // Keep critical actuators and siren sweep alive during proxy transfers
-    unsigned long curMs = millis();
-    updateAllServos(curMs);
-    updateSiren(curMs);
-  }
-  client.stop();
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,7 +983,7 @@ void handleApiStatus() {
           ",\"id\":" + String(plateCamState.lastMatchId) +
           ",\"conf\":" + String(plateCamState.lastConfidence) +
           ",\"label\":\"" + smartHomeJsonEscape(plateCamState.lastLabel) + "\"" +
-          ",\"ageSec\":" + String(plateCamState.seen ? ((now - plateCamState.lastEventMs) / 1000) : 9999) + "},";
+          ",\"ageSec\":" + String(plateCamState.seen ? ((now - plateCamState.lastSeenMs) / 1000) : 9999) + "},";
 
   // RFID Telemetry
   json += "\"rfid\":{";
@@ -2308,8 +2218,6 @@ void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
     char msg[64];
     snprintf(msg, sizeof(msg), "Home Wi-Fi connected! Assigned IP: %s", WiFi.localIP().toString().c_str());
     addEventLog("success", msg);
-    sntp_set_time_sync_notification_cb([](struct timeval *tv) { GateSecurity::clockSynchronized(tv->tv_sec); });
-    if (*GateSecurity::ntpServer()) configTime(0, 0, GateSecurity::ntpServer());
   } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
     static unsigned long lastStaDiscMs = 0;
     if (millis() - lastStaDiscMs >= 10000) {
@@ -2413,6 +2321,11 @@ void setup() {
 
   // Network initialization
   initHubWiFi();
+  // SNTP retries while interfaces come up, including a local server on the SoftAP.
+  if (*GateSecurity::ntpServer()) {
+    sntp_set_time_sync_notification_cb([](struct timeval *tv) { GateSecurity::clockSynchronized(tv->tv_sec); });
+    configTime(0, 0, GateSecurity::ntpServer());
+  }
 
   // ESP-NOW
   if (esp_now_init() == ESP_OK && GateSecurity::initCameraRadio()) {
@@ -2431,7 +2344,7 @@ void setup() {
       server.send(409, "text/plain", "Wait until the gates and alarms are idle.");
       return;
     }
-    SecureOta::handle(server);
+    SecureOta::handle(server, "smarthome_hub");
   });
   server.on("/", HTTP_GET, [] { if (GateSecurity::dashboardAuthorized(server, false)) handleRoot(); });
   server.on("/api/status", HTTP_GET, [] { if (GateSecurity::dashboardAuthorized(server, false)) handleApiStatus(); });
@@ -2443,8 +2356,6 @@ void setup() {
   server.on("/api/config", HTTP_POST, [] { if (GateSecurity::dashboardAuthorized(server, true)) handleApiConfig(); });
   server.on("/api/time", HTTP_POST, [] { if (GateSecurity::dashboardAuthorized(server, true)) handleApiTime(); });
   server.on("/api/wifi", HTTP_POST, [] { if (GateSecurity::dashboardAuthorized(server, true)) handleApiWifi(); });
-  server.on("/api/cam/1/preview.jpg", HTTP_GET, [] { if (GateSecurity::dashboardAuthorized(server, false)) handleCamProxy(1); });
-  server.on("/api/cam/2/preview.jpg", HTTP_GET, [] { if (GateSecurity::dashboardAuthorized(server, false)) handleCamProxy(2); });
   server.begin();
 
   addEventLog("info", "Smart Home Hub started. Web Admin ready.");
@@ -2461,7 +2372,10 @@ void loop() {
   // 1. Process incoming ESP-NOW camera events
   IncomingCamPacket item;
   while (popCamPacket(item)) {
-    if (GateSecurity::authenticateCamera(item.pkt, item.srcMac)) handleCamEvent(item, millis());
+    if (GateSecurity::authenticateCamera(item.pkt, item.srcMac)) {
+      handleCamEvent(item, millis());
+      GateSecurity::acknowledgeCamera(item.pkt);
+    }
   }
   if (GateSecurity::poll(now)) {
     camAlarmUntilMs = now + g_cfg.camAlarmMs;

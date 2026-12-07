@@ -17,7 +17,7 @@ constexpr uint8_t FACE_CAM_IP[4] = {192, 168, 4, 101};
 constexpr uint8_t PLATE_CAM_IP[4] = {192, 168, 4, 102};
 constexpr uint8_t SUBNET_MASK[4] = {255, 255, 255, 0};
 
-constexpr uint32_t PACKET_MAGIC = 0x53484332; // "SHC2"
+constexpr uint32_t PACKET_MAGIC = 0x53484333; // "SHC3"
 
 enum CamSource : uint8_t {
   CAM_SOURCE_FACE = 1,
@@ -35,6 +35,7 @@ enum PacketStage : uint8_t {
   CHALLENGE_REQUEST = 1,
   CHALLENGE_REPLY = 2,
   EVENT_PROOF = 3,
+  EVENT_RECEIPT = 4,
 };
 
 constexpr size_t CAM_LABEL_SIZE = 70;

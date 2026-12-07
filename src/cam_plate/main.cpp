@@ -1302,7 +1302,7 @@ void setup() {
   server.on("/api/test", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleTest(); });
   server.on("/api/security/ota", [] {
     if (camNetAuthorize(server, false) && (server.method() == HTTP_GET || server.method() == HTTP_POST))
-      SecureOta::handle(server);
+      SecureOta::handle(server, "smarthome_plate");
   });
   camNetBindHttp(server);
   server.begin();

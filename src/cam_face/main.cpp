@@ -236,79 +236,90 @@ void saveConfigToNvs(const FaceConfig &cfg) {
 }
 
 // Validates and loads the "fr" Flash partition used by ESP-DL's MFN112_1X_S8.
-// Binary layout written by mfn::MFN<int8_t>::write_ids_to_flash():
-//   offset 0 (int32_t): flash_key   = 0x016C9041 (23892033)
-//   offset 4 (int32_t): enrolledNum = 0 .. 29 (for a 64 KB partition)
-//   offset 8 (int32_t): embLen      = 512 (float elements per face embedding)
-//   offset 12 + i*36  : int32_t id (4B) + char name[32] (32B)
-//
-// Workaround for two bugs in precompiled libmfn.a:
-//   1) clear_id(true) writes offset 0 and offset 4, but leaves offset 8 (embLen)
-//      untouched (-1 on erased flash).
-//   2) When enrolledNum == 0 in flash and 0 in RAM on boot, check_partition()
-//      returns 0x016C9041 (!= 0), causing set_ids_from_flash() to read offset 8
-//      into this->emb_len and abort in dl::Tensor<float>::set_shape({ -1 }).
+// Keep the ESP-DL flash format so existing enrolled IDs survive firmware updates.
+constexpr int32_t FACE_DB_MAGIC = 0x016C9041;
+constexpr int32_t FACE_EMBEDDING_LENGTH = 512;
+constexpr size_t FACE_EMBEDDING_BYTES = FACE_EMBEDDING_LENGTH * sizeof(float);
+struct FaceFlashHeader {
+  int32_t magic;
+  int32_t count;
+  int32_t embeddingLength;
+};
+struct FaceFlashId {
+  int32_t id;
+  char name[32];
+};
+static_assert(sizeof(FaceFlashHeader) == 12 && sizeof(FaceFlashId) == 36, "ESP-DL flash format changed");
+
+const esp_partition_t *facePartition() {
+  return esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "fr");
+}
+
+// Mirrors MFN::set_partition in the pinned ESP-DL library.
+constexpr size_t faceEmbeddingOffset(size_t partitionSize) {
+  return ((((partitionSize - 40) / (sizeof(FaceFlashId) + FACE_EMBEDDING_BYTES)) *
+            sizeof(FaceFlashId) + 24) / 16 + 1) * 16;
+}
+static_assert(faceEmbeddingOffset(0x10000) == 1152, "Legacy ESP-DL embedding offset");
+static_assert(faceEmbeddingOffset(0x20000) == 2272, "Current ESP-DL embedding offset");
+
+bool saveFaceFlash(FaceRecognition112V1S8 &recognizer) {
+  const auto *partition = facePartition();
+  if (!partition || partition->size < 4096) return false;
+  const auto ids = recognizer.get_enrolled_ids();
+  const size_t embeddingOffset = faceEmbeddingOffset(partition->size);
+  const FaceFlashHeader header = {FACE_DB_MAGIC, static_cast<int32_t>(ids.size()), FACE_EMBEDDING_LENGTH};
+
+  alignas(16) uint8_t metadata[16 + 36 * 29] = {};
+  const size_t metadataSize = (sizeof(header) + ids.size() * sizeof(FaceFlashId) + 15) & ~size_t(15);
+  if (metadataSize > sizeof(metadata) || metadataSize > embeddingOffset ||
+      embeddingOffset + ids.size() * FACE_EMBEDDING_BYTES > partition->size) return false;
+  memcpy(metadata, &header, sizeof(header));
+  for (size_t i = 0; i < ids.size(); ++i) {
+    FaceFlashId record = {};
+    record.id = ids[i].id;
+    snprintf(record.name, sizeof(record.name), "%s", ids[i].name.c_str());
+    memcpy(metadata + sizeof(header) + i * sizeof(record), &record, sizeof(record));
+    if (recognizer.get_face_emb(record.id).get_size() != FACE_EMBEDDING_LENGTH) return false;
+  }
+
+  // Erase old embeddings, including deleted IDs. Commit the valid header last.
+  // ESP32 encrypted writes require offsets and lengths aligned to 16 bytes.
+  if (esp_partition_erase_range(partition, 0, partition->size) != ESP_OK) return false;
+  alignas(16) uint8_t embedding[FACE_EMBEDDING_BYTES];
+  for (size_t i = 0; i < ids.size(); ++i) {
+    memcpy(embedding, recognizer.get_face_emb(ids[i].id).get_element_ptr(), sizeof(embedding));
+    if (esp_partition_write(partition, embeddingOffset + i * sizeof(embedding), embedding, sizeof(embedding)) != ESP_OK)
+      return false;
+  }
+  if (metadataSize > 16 && esp_partition_write(partition, 16, metadata + 16, metadataSize - 16) != ESP_OK)
+    return false;
+  return esp_partition_write(partition, 0, metadata, 16) == ESP_OK;
+}
+
 bool initAndLoadFaceFlash(FaceRecognition112V1S8 &recognizer) {
-  constexpr int32_t FR_FLASH_MAGIC = 0x016C9041;
-  constexpr int32_t FR_EMB_LEN = 512;
-  constexpr int32_t FR_MAX_IDS = 29;
+  const auto *partition = facePartition();
+  if (!partition || partition->size < 4096 ||
+      recognizer.set_partition(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "fr") != 1) return false;
 
-  const esp_partition_t *frPart = esp_partition_find_first(
-      ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "fr");
-  if (!frPart) {
-    Serial.println("[FACE] WARNING: 'fr' flash partition not found; faces will not persist.");
-    return false;
+  uint8_t raw[16];
+  if (esp_partition_read_raw(partition, 0, raw, sizeof(raw)) != ESP_OK) return false;
+  if (std::all_of(raw, raw + sizeof(raw), [](uint8_t value) { return value == 0xff; })) return true;
+
+  FaceFlashHeader header = {};
+  if (esp_partition_read(partition, 0, &header, sizeof(header)) != ESP_OK ||
+      header.magic != FACE_DB_MAGIC || header.count < 0 || header.count > 29 ||
+      header.embeddingLength != FACE_EMBEDDING_LENGTH ||
+      faceEmbeddingOffset(partition->size) + header.count * FACE_EMBEDDING_BYTES > partition->size) return false;
+  for (int32_t i = 0; i < header.count; ++i) {
+    FaceFlashId record = {};
+    if (esp_partition_read(partition, sizeof(header) + i * sizeof(record), &record, sizeof(record)) != ESP_OK ||
+        record.id < 0 || record.id > 1000 || !memchr(record.name, '\0', sizeof(record.name))) return false;
   }
-
-  if (recognizer.set_partition(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "fr") != 1) {
-    Serial.println("[FACE] WARNING: recognizer.set_partition('fr') failed.");
-    return false;
-  }
-
-  struct FrFlashHeader {
-    int32_t magic;
-    int32_t enrolledNum;
-    int32_t embLen;
-  } hdr = {-1, -1, -1};
-
-  bool headerValid = false;
-  if (esp_partition_read(frPart, 0, &hdr, sizeof(hdr)) == ESP_OK) {
-    if (hdr.magic == FR_FLASH_MAGIC &&
-        hdr.enrolledNum >= 0 && hdr.enrolledNum <= FR_MAX_IDS &&
-        hdr.embLen == FR_EMB_LEN) {
-      headerValid = true;
-      for (int32_t i = 0; i < hdr.enrolledNum; ++i) {
-        struct FrIdRecord {
-          int32_t id;
-          char name[32];
-        } rec = {-1, {0}};
-        size_t off = 12 + static_cast<size_t>(i) * sizeof(FrIdRecord);
-        if (esp_partition_read(frPart, off, &rec, sizeof(rec)) != ESP_OK ||
-            rec.id < 0 || rec.id > 1000 ||
-            memchr(rec.name, '\0', sizeof(rec.name)) == nullptr) {
-          headerValid = false;
-          break;
-        }
-      }
-    }
-  }
-
-  if (!headerValid) {
-    Serial.printf("[FACE] Formatting 'fr' flash partition (magic=0x%08x count=%d embLen=%d)\n",
-                  static_cast<unsigned>(hdr.magic),
-                  static_cast<int>(hdr.enrolledNum),
-                  static_cast<int>(hdr.embLen));
-    recognizer.clear_id(false);
-    recognizer.write_ids_to_flash();
-    return true;
-  }
-
-  if (hdr.enrolledNum > 0) {
-    int loaded = recognizer.set_ids_from_flash();
-    Serial.printf("[FACE] Loaded %d enrolled face(s) from 'fr' partition (status=%d)\n",
-                  static_cast<int>(hdr.enrolledNum), loaded);
-  }
-  return true;
+  if (header.count == 0) return true;
+  if (recognizer.set_ids_from_flash() == header.count) return true;
+  recognizer.clear_id(false);
+  return false;
 }
 
 void syncEnrolledSnapshot(FaceRecognition112V1S8 &recognizer, FaceStatusSnapshot &snap) {
@@ -827,13 +838,18 @@ void faceWorkerTask(void * /*param*/) {
 
     if (doClear) {
       recognizer.clear_id(false);
-      recognizer.write_ids_to_flash();
+      flashOk = saveFaceFlash(recognizer);
       unknownStreak = 0;
       trackedId = -1;
-      Serial.println("Cleared all enrolled faces from Flash.");
+      livenessId = -1;
+      turnSeen = false;
+      livenessSent = false;
+      Serial.println(flashOk ? "Cleared all enrolled faces from Flash." : "Face flash clear failed.");
       if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
         syncEnrolledSnapshot(recognizer, g_status);
-        snprintf(g_status.enrollMessage, sizeof(g_status.enrollMessage), "Cleared all enrolled faces");
+        g_status.flashOk = flashOk;
+        snprintf(g_status.enrollMessage, sizeof(g_status.enrollMessage), "%s",
+                 flashOk ? "Cleared all enrolled faces" : "Face data could not be cleared from flash");
         xSemaphoreGive(stateMutex);
       }
     }
@@ -841,14 +857,19 @@ void faceWorkerTask(void * /*param*/) {
     if (!deleteIds.empty()) {
       for (int id : deleteIds) {
         recognizer.delete_id(id, false);
-        Serial.printf("Deleted face ID #%d from Flash.\n", id);
       }
-      recognizer.write_ids_to_flash();
+      flashOk = saveFaceFlash(recognizer);
       unknownStreak = 0;
       trackedId = -1;
+      livenessId = -1;
+      turnSeen = false;
+      livenessSent = false;
       if (xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
         syncEnrolledSnapshot(recognizer, g_status);
-        if (deleteIds.size() == 1) {
+        g_status.flashOk = flashOk;
+        if (!flashOk) {
+          snprintf(g_status.enrollMessage, sizeof(g_status.enrollMessage), "Face deletion could not be saved to flash");
+        } else if (deleteIds.size() == 1) {
           snprintf(g_status.enrollMessage, sizeof(g_status.enrollMessage),
                    "Deleted face ID #%d", deleteIds[0]);
         } else {
@@ -965,8 +986,12 @@ void faceWorkerTask(void * /*param*/) {
                                                imgShape,
                                                landmarks,
                                                std::string(enrollTarget),
-                                               true);
-          enrolledNow = (enrolledNewId >= 0);
+                                               false);
+          if (enrolledNewId >= 0) {
+            flashOk = saveFaceFlash(recognizer);
+            if (!flashOk) recognizer.delete_id(enrolledNewId, false);
+          }
+          enrolledNow = enrolledNewId >= 0 && flashOk;
           overlayState = enrolledNewId;
           snprintf(resultLabel, sizeof(resultLabel), enrolledNow ? "ENROLLED" : "ENROLL ERR");
           if (enrolledNow) {
@@ -1059,7 +1084,7 @@ void faceWorkerTask(void * /*param*/) {
             turnSeen = false;
             livenessSent = false;
           }
-          if (livenessId == matchedId && turnSeen && !livenessSent &&
+          if (flashOk && livenessId == matchedId && turnSeen && !livenessSent &&
               fabsf(noseOffset) < 0.10f && now - lastRecognizedSentMs >= RECOGNIZED_COOLDOWN_MS) {
             lastRecognizedSentMs = now;
             livenessSent = camNetSendEvent(SmartHomeNet::CAM_EVENT_RECOGNIZED,
@@ -1138,6 +1163,7 @@ void faceWorkerTask(void * /*param*/) {
       snprintf(g_status.lastResult, sizeof(g_status.lastResult), "%s", resultLabel);
       snprintf(g_status.lastMatchName, sizeof(g_status.lastMatchName), "%s", matchedName);
 
+      g_status.flashOk = flashOk;
       if (enrollActive && enrollAttempted && g_enrollSeq == enrollSeq) {
         g_enrollPending = false;
         g_status.enrollPending = false;
@@ -2260,7 +2286,7 @@ void setup() {
   server.on("/api/config", HTTP_POST, [] { if (camNetAuthorize(server, false)) handleConfig(); });
   server.on("/api/security/ota", [] {
     if (camNetAuthorize(server, false) && (server.method() == HTTP_GET || server.method() == HTTP_POST))
-      SecureOta::handle(server);
+      SecureOta::handle(server, "smarthome_face_local");
   });
   camNetBindHttp(server);
   server.begin();

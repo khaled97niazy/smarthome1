@@ -29,6 +29,9 @@ struct CameraPeer {
   CamEventPacket request;
   uint8_t challenge[16];
   uint32_t issuedAt;
+  uint32_t confirmedAt;
+  bool hasConfirmed;
+  uint8_t lastProofTag[32];
 };
 
 struct Pass {
@@ -59,7 +62,7 @@ struct AuditStore {
 };
 
 Preferences security;
-String apPassword, gatewayKey, serviceKey, ntpHost;
+String apPassword, gatewayKey, ntpHost;
 uint8_t adminHash[32], viewerHash[32], guestKey[32], auditKey[32], pmk[16];
 CameraPeer cameras[2];
 uint8_t gatewayMac[6];
@@ -346,7 +349,6 @@ void begin() {
   apPassword = security.getString("wifi");
   ntpHost = security.getString("ntp");
   gatewayKey = security.getString("gateway");
-  serviceKey = security.getString("camservice");
   adminReady = GateCrypto::readKey(security, "adminsha", adminHash, sizeof(adminHash));
   viewerReady = GateCrypto::readKey(security, "viewsha", viewerHash, sizeof(viewerHash));
   guestsReady = GateCrypto::readKey(security, "guest", guestKey, sizeof(guestKey));
@@ -381,7 +383,6 @@ void begin() {
 
 String wifiPassword() { return apPassword; }
 const char *ntpServer() { return ntpHost.c_str(); }
-String cameraServiceKey() { return serviceKey; }
 void clockSynchronized(uint64_t epoch) {
   if (epoch < 1704067200 || epoch > 2147483647) return;
   const uint64_t tick = esp_timer_get_time() / 1000000ULL;
@@ -407,6 +408,22 @@ bool initCameraRadio() {
     radioReady |= camera.ready;
   }
   return radioReady;
+}
+
+void sendCameraReceipt(const CamEventPacket &packet, const CameraPeer &peer) {
+  CamEventPacket receipt = packet;
+  memset(receipt.label, 0, sizeof(receipt.label));
+  receipt.stage = EVENT_RECEIPT;
+  if (GateCrypto::sign(receipt, peer.key))
+    esp_now_send(peer.mac, reinterpret_cast<const uint8_t *>(&receipt), sizeof(receipt));
+}
+
+void acknowledgeCamera(const CamEventPacket &packet) {
+  auto &peer = cameras[packet.source == CAM_SOURCE_FACE ? 0 : 1];
+  peer.confirmedAt = millis();
+  peer.hasConfirmed = true;
+  memcpy(peer.lastProofTag, packet.tag, sizeof(peer.lastProofTag));
+  sendCameraReceipt(packet, peer);
 }
 
 bool authenticateCamera(const CamEventPacket &packet, const uint8_t mac[6]) {
@@ -439,7 +456,14 @@ bool authenticateCamera(const CamEventPacket &packet, const uint8_t mac[6]) {
         esp_now_send(peer.mac, reinterpret_cast<const uint8_t *>(&reply), sizeof(reply)) == ESP_OK;
     return false;
   }
-  return packet.stage == EVENT_PROOF && CameraChallenge::consume(peer.pending, peer.issuedAt, now,
+  if (packet.stage != EVENT_PROOF) return false;
+  if (peer.hasConfirmed && now - peer.confirmedAt <= 2000 &&
+      GateCrypto::equal(packet.tag, peer.lastProofTag, sizeof(peer.lastProofTag))) {
+    // A lost receipt may be requested again without processing the event twice.
+    sendCameraReceipt(packet, peer);
+    return false;
+  }
+  return CameraChallenge::consume(peer.pending, peer.issuedAt, now,
       GateCrypto::equal(&packet, &peer.request, offsetof(CamEventPacket, stage)),
       GateCrypto::equal(packet.challenge, peer.challenge, sizeof(peer.challenge)));
 }
@@ -452,6 +476,9 @@ void bindDashboard(WebServer &server) {
   server.on("/api/guest/passes", HTTP_POST, updatePass);
   server.on("/api/guest/qr", HTTP_GET, showQr);
   server.on("/api/security/audit", HTTP_GET, exportAudit);
+  server.on("/api/security/view", HTTP_GET, [] {
+    if (dashboardAuthorized(*web, false)) web->send(204);
+  });
   server.on("/api/security/camera", HTTP_GET, [] {
     if (dashboardAuthorized(*web, true)) web->send(204);
   });

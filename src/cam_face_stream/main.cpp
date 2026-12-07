@@ -1904,7 +1904,7 @@ void setup() {
   });
   server.on("/api/security/ota", [] {
     if (camNetAuthorize(server, false) && (server.method() == HTTP_GET || server.method() == HTTP_POST))
-      SecureOta::handle(server);
+      SecureOta::handle(server, "smarthome_face_stream");
   });
   camNetBindHttp(server);
   server.begin();

@@ -7,9 +7,9 @@ namespace GateSecurity {
 void begin();
 String wifiPassword();
 const char *ntpServer();
-String cameraServiceKey();
 bool initCameraRadio();
 bool authenticateCamera(const SmartHomeNet::CamEventPacket &packet, const uint8_t mac[6]);
+void acknowledgeCamera(const SmartHomeNet::CamEventPacket &packet);
 void bindDashboard(WebServer &server);
 bool dashboardAuthorized(WebServer &server, bool operatorOnly);
 void audit(const char *actor, const char *action, const char *details);

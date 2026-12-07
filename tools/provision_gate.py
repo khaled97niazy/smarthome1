@@ -4,6 +4,7 @@ import argparse
 import base64
 import csv
 import hashlib
+import ipaddress
 import json
 from pathlib import Path
 import secrets
@@ -50,6 +51,7 @@ def main():
     parser.add_argument("--lockdown-count", type=int, choices=range(2, 21), default=5)
     parser.add_argument("--tamper-pin", type=int, choices=(36, 39), help="Input-only pin with an external 3.3 V pull-up")
     parser.add_argument("--ntp", required=True, help="NTP server reachable from the hub on the management network")
+    parser.add_argument("--device-dns", type=ipaddress.IPv4Address, help="DNS server reachable from camera devices")
     parser.add_argument("--ota-base", help="HTTPS directory containing the device-specific signed updates")
     parser.add_argument("--ota-ca", type=Path, help="PEM CA certificate for signed OTA downloads")
     args = parser.parse_args()
@@ -88,7 +90,7 @@ def main():
     pmk = secrets.token_bytes(16)
     audit_key = secrets.token_bytes(32)
     hub = {
-        "wifi": wifi, "gateway": gateway, "camservice": camera_service, "ntp": args.ntp,
+        "wifi": wifi, "gateway": gateway, "ntp": args.ntp,
         "gwmac": args.gateway_sta, "pmk": pmk, "guest": secrets.token_bytes(32),
         "audit": audit_key, "adminsha": basic_hash("operator", operator),
         "viewsha": basic_hash("viewer", viewer), "lockcount": ("u8", args.lockdown_count),
@@ -106,7 +108,9 @@ def main():
         event = secrets.token_bytes(32)
         hub.update({f"{name}mac": mac, f"{name}lmk": lmk, f"{name}key": event})
         camera = {"wifi": wifi, "hubmac": args.hub_ap, "pmk": pmk,
-                  "lmk": lmk, "event": event, "camservice": service, **ota(name)}
+                  "lmk": lmk, "event": event, "camservice": service, "ntp": args.ntp, **ota(name)}
+        if args.device_dns:
+            camera["dns"] = args.device_dns.packed
         if name == "face":
             camera["bridge"] = bridge
         write_nvs(args.out / f"{name}.csv", camera)

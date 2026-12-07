@@ -109,7 +109,9 @@ bool guestQrObserve(const camera_fb_t &frame) {
     d.lastSeen = now;
     if (!d.dispatched && now - d.lastSend > 400) {
       d.lastSend = now;
-      d.dispatched = camNetSendEvent(SmartHomeNet::CAM_EVENT_GUEST_QR, -1, 0, d.presented);
+      // A lost receipt leaves the gate decision uncertain. Require a new
+      // physical presentation before issuing another distinct authorization.
+      camNetSendEvent(SmartHomeNet::CAM_EVENT_GUEST_QR, -1, 0, d.presented, &d.dispatched);
     }
     return true;
   }
