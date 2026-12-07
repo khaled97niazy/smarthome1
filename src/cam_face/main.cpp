@@ -74,7 +74,7 @@ struct FaceStatusSnapshot {
   bool enrollPending = false;
   uint32_t enrollRemainingMs = 0;
   char enrollTargetName[24] = "";
-  char enrollMessage[64] = "Idle";
+  char enrollMessage[80] = "Idle";
   char lastResult[24] = "NONE";
   char lastMatchName[24] = "---";
   int lastMatchId = -1;
